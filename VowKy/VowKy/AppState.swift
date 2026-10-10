@@ -491,6 +491,7 @@ final class AppState: ObservableObject {
     }
 
     private func stopRecordingAndRecognize() {
+        let stoppedAt = Date()  // 诊断：「停止→插入」耗时（字母 a 问题出在松手前就插入）
         let samples = audioRecorder.stopRecording()
         CrashLogger.log("[Recognize] Stopped recording, \(samples.count) samples")
         print("[VowKy][AppState] Recording stopped, samples count: \(samples.count)")
@@ -555,8 +556,9 @@ final class AppState: ObservableObject {
             // Valid result: insert text and return to idle
             recordRecognitionResult(text: finalText, sourceType: "voice")
             let autoCopy = UserDefaults.standard.bool(forKey: "autoCopyToClipboard")
-            CrashLogger.log("[Recognize] Inserting text, autoCopyToClipboard=\(autoCopy)")
-            textOutputService?.insertText(finalText, copyToClipboard: autoCopy)
+            let stopToInsertMs = Int(Date().timeIntervalSince(stoppedAt) * 1000)
+            CrashLogger.log("[Recognize] Inserting text, autoCopyToClipboard=\(autoCopy), stop→insert=\(stopToInsertMs)ms")
+            await textOutputService?.insertText(finalText, copyToClipboard: autoCopy)
             backupService?.finalizeAndDelete()
             AnalyticsService.shared.trackRecognition()
             let durationMs = Int((Date().timeIntervalSince(self.recordingStartTime ?? Date())) * 1000)
@@ -859,7 +861,7 @@ final class AppState: ObservableObject {
             let finalText = text
             recordRecognitionResult(text: finalText, sourceType: "voice")
             let autoCopy = UserDefaults.standard.bool(forKey: "autoCopyToClipboard")
-            textOutputService?.insertText(finalText, copyToClipboard: autoCopy)
+            await textOutputService?.insertText(finalText, copyToClipboard: autoCopy)
             backup.deleteBackup()
             AnalyticsService.shared.trackRecovery()
             state = .idle

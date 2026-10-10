@@ -10,7 +10,7 @@ final class CGEventPasteTests: XCTestCase {
 
     // MARK: - #55: CGEvent insertText 文字出现
 
-    func test55_cgEventInsert_textAppears() throws {
+    func test55_cgEventInsert_textAppears() async throws {
         guard AXIsProcessTrusted() else {
             throw XCTSkip("Accessibility permission not granted")
         }
@@ -38,7 +38,7 @@ final class CGEventPasteTests: XCTestCase {
         RunLoop.main.run(until: Date(timeIntervalSinceNow: 0.2))
 
         // Insert text via CGEvent keyboard simulation
-        textService.insertText("CGEvent输入测试")
+        await textService.insertText("CGEvent输入测试")
 
         // Process events to let the input go through
         RunLoop.main.run(until: Date(timeIntervalSinceNow: 1.0))
@@ -58,7 +58,7 @@ final class CGEventPasteTests: XCTestCase {
 
     // MARK: - #56: insertText 不修改剪贴板
 
-    func test56_insertText_doesNotModifyClipboard() throws {
+    func test56_insertText_doesNotModifyClipboard() async throws {
         guard AXIsProcessTrusted() else {
             throw XCTSkip("Accessibility permission not granted")
         }
@@ -71,7 +71,7 @@ final class CGEventPasteTests: XCTestCase {
         pasteboard.setString("原始剪贴板内容", forType: .string)
 
         // Insert text (should NOT touch clipboard)
-        textService.insertText("识别的文字")
+        await textService.insertText("识别的文字")
 
         RunLoop.main.run(until: Date(timeIntervalSinceNow: 0.5))
 

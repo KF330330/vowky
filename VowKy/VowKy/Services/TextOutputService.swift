@@ -7,7 +7,9 @@ final class TextOutputService {
     /// Insert text at the current cursor position.
     /// Uses clipboard paste for Electron apps (CGEvent causes duplication in Chromium),
     /// and CGEvent keyboard simulation for native macOS apps.
-    func insertText(_ text: String, copyToClipboard: Bool = false) {
+    /// CGEvent 分支先等用户松开停止快捷键的修饰键（最多 0.5 s），防止合成按键继承 ⌘ 变成「a」。
+    @MainActor
+    func insertText(_ text: String, copyToClipboard: Bool = false) async {
         let frontApp = NSWorkspace.shared.frontmostApplication
         let appName = frontApp?.localizedName ?? "unknown"
         let bundleId = frontApp?.bundleIdentifier ?? "unknown"
@@ -18,6 +20,8 @@ final class TextOutputService {
             print("[VowKy][TextOutput] Electron app detected, using clipboard strategy")
             insertViaClipboard(text, keepInClipboard: copyToClipboard)
         } else {
+            let wait = await ModifierReleaseWaiter.wait()
+            CrashLogger.log("[TextOutput] modifiers before insert: initial=0x\(String(wait.initialFlags, radix: 16)) final=0x\(String(wait.finalFlags, radix: 16)) waited=\(wait.waitedMs)ms released=\(wait.released)")
             insertViaCGEvent(text)
             if copyToClipboard {
                 let pb = NSPasteboard.general
@@ -48,15 +52,23 @@ final class TextOutputService {
 
         for start in stride(from: 0, to: utf16.count, by: chunkSize) {
             let end = min(start + chunkSize, utf16.count)
-            var chunk = Array(utf16[start..<end])
-
-            let keyDown = CGEvent(keyboardEventSource: source, virtualKey: 0, keyDown: true)
-            keyDown?.keyboardSetUnicodeString(stringLength: chunk.count, unicodeString: &chunk)
+            let (keyDown, keyUp) = Self.makeUnicodeKeyEvents(Array(utf16[start..<end]), source: source)
             keyDown?.post(tap: .cghidEventTap)
-
-            let keyUp = CGEvent(keyboardEventSource: source, virtualKey: 0, keyDown: false)
             keyUp?.post(tap: .cghidEventTap)
         }
+    }
+
+    /// 构造一组携带 Unicode 文本的合成按键。keyDown/keyUp 都显式清空 flags：
+    /// 不继承事件源里仍按着的修饰键，否则 ⌘ + virtualKey 0（A 键）会被目标 App 当成快捷键。
+    static func makeUnicodeKeyEvents(_ chunk: [UniChar], source: CGEventSource?) -> (CGEvent?, CGEvent?) {
+        var chunk = chunk
+        let keyDown = CGEvent(keyboardEventSource: source, virtualKey: 0, keyDown: true)
+        keyDown?.flags = []
+        keyDown?.keyboardSetUnicodeString(stringLength: chunk.count, unicodeString: &chunk)
+
+        let keyUp = CGEvent(keyboardEventSource: source, virtualKey: 0, keyDown: false)
+        keyUp?.flags = []
+        return (keyDown, keyUp)
     }
 
     /// Insert text via clipboard paste (Cmd+V). Saves and restores original clipboard content.

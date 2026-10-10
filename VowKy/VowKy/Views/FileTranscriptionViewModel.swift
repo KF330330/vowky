@@ -871,7 +871,9 @@ final class FileTranscriptionViewModel: ObservableObject {
 
         let text = resultText
         DispatchQueue.main.asyncAfter(deadline: .now() + 0.25) { [appState] in
-            (appState.textOutputService ?? TextOutputService()).insertText(text)
+            Task { @MainActor in
+                await (appState.textOutputService ?? TextOutputService()).insertText(text)
+            }
         }
     }
 

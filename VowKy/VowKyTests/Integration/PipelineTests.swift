@@ -43,7 +43,7 @@ final class PipelineTests: XCTestCase {
         pasteboard.setString("sentinel", forType: .string)
 
         let textService = TextOutputService()
-        textService.insertText(result!)
+        await textService.insertText(result!)
 
         // Verify clipboard was NOT modified
         let clipboardText = pasteboard.string(forType: .string)
