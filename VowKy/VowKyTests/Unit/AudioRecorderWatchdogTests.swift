@@ -46,6 +46,7 @@ private final class SyntheticMicBackend: MicCaptureBackend {
 
     private let queue = DispatchQueue(label: "test.synthetic.mic")
     private let hangOnStop: Bool
+    private let amplitude: Float
     private let format = AVAudioFormat(
         commonFormat: .pcmFormatFloat32,
         sampleRate: SyntheticMicBackend.sampleRate,
@@ -53,14 +54,16 @@ private final class SyntheticMicBackend: MicCaptureBackend {
         interleaved: false
     )!
 
-    init(hangOnStop: Bool = false) {
+    init(hangOnStop: Bool = false, amplitude: Float = SyntheticMicBackend.amplitude) {
         self.hangOnStop = hangOnStop
+        self.amplitude = amplitude
     }
 
     var nativeFormat: AVAudioFormat? { format }
 
     func start(onBuffer: @escaping (AVAudioPCMBuffer) -> Void) throws {
         let fmt = format
+        let level = amplitude
         queue.async {
             var phase = 0.0
             let increment = 2.0 * Double.pi * 440.0 / SyntheticMicBackend.sampleRate
@@ -71,7 +74,7 @@ private final class SyntheticMicBackend: MicCaptureBackend {
                       let channels = buffer.floatChannelData else { return }
                 buffer.frameLength = AVAudioFrameCount(frames)
                 for i in 0..<frames {
-                    let value = Float(sin(phase)) * SyntheticMicBackend.amplitude
+                    let value = Float(sin(phase)) * level
                     channels[0][i] = value
                     channels[1][i] = value
                     phase += increment
@@ -345,6 +348,103 @@ final class AudioRecorderWatchdogTests: XCTestCase {
         XCTAssertLessThan(elapsed, 0.5, "未启动时 stop 必须立即返回，实际耗时 \(elapsed)s")
         XCTAssertEqual(results.values.count, 10)
         XCTAssertTrue(results.values.allSatisfy { $0 }, "未启动时 stop 应返回空样本")
+    }
+
+    // MARK: - #10 麦克风统计：弱信号原样录下（不放大），统计基于同一份样本
+
+    func test10_weakSignal_notAmplified_statsMatchRecordedSamples() throws {
+        let recorder = makeRecorder { SyntheticMicBackend(amplitude: 0.005) }
+
+        let collector = SampleCollector()
+        recorder.onSamplesCaptured = { collector.record($0) }
+
+        try recorder.startRecording()
+        XCTAssertTrue(waitForSamples(collector, atLeast: 15_000, timeout: 5.0),
+                      "实际 \(collector.count)")
+        let samples = recorder.stopRecording()
+
+        let peak = samples.reduce(Float(0)) { max($0, abs($1)) }
+        XCTAssertEqual(peak, 0.005, accuracy: 0.0005, "样本不得被放大，实际峰值 \(peak)")
+
+        let stats = try XCTUnwrap(recorder.lastSessionStats)
+        XCTAssertEqual(stats.sampleCount, samples.count)
+        XCTAssertEqual(stats.preGainPeak, peak, "统计必须与录到的样本同源")
+        XCTAssertEqual(stats.preGainPeak, 0.005, accuracy: 0.0005)
+        XCTAssertEqual(stats.nonZeroCount, samples.filter { $0 != 0 }.count)
+    }
+
+    // MARK: - #11 全零后端：nonZeroCount == 0
+
+    func test11_allZeroBackend_nonZeroCountIsZero() throws {
+        let recorder = makeRecorder { SyntheticMicBackend(amplitude: 0) }
+
+        let collector = SampleCollector()
+        recorder.onSamplesCaptured = { collector.record($0) }
+
+        try recorder.startRecording()
+        XCTAssertTrue(waitForSamples(collector, atLeast: 15_000, timeout: 5.0),
+                      "实际 \(collector.count)")
+        let samples = recorder.stopRecording()
+
+        let stats = try XCTUnwrap(recorder.lastSessionStats)
+        XCTAssertGreaterThanOrEqual(stats.sampleCount, 15_000)
+        XCTAssertEqual(stats.sampleCount, samples.count)
+        XCTAssertEqual(stats.nonZeroCount, 0)
+        XCTAssertEqual(stats.preGainPeak, 0)
+    }
+
+    // MARK: - #12 会话进行中统计为 nil；连续两场互不串
+
+    func test12_statsNilDuringSession_independentAcrossSessions() throws {
+        let callCount = NSCounter()
+        let recorder = makeRecorder {
+            callCount.increment() == 1 ? SyntheticMicBackend() : SyntheticMicBackend(amplitude: 0)
+        }
+        XCTAssertNil(recorder.lastSessionStats, "从未录过时应为 nil")
+
+        let collector = SampleCollector()
+        recorder.onSamplesCaptured = { collector.record($0) }
+
+        try recorder.startRecording()
+        XCTAssertNil(recorder.lastSessionStats, "开始后、停止前应为 nil")
+        XCTAssertTrue(waitForSamples(collector, atLeast: 15_000, timeout: 5.0),
+                      "实际 \(collector.count)")
+        XCTAssertNil(recorder.lastSessionStats, "录音进行中应为 nil")
+        let first = recorder.stopRecording()
+        let firstStats = try XCTUnwrap(recorder.lastSessionStats)
+        XCTAssertEqual(firstStats.sampleCount, first.count)
+        XCTAssertGreaterThan(firstStats.nonZeroCount, 0)
+        XCTAssertGreaterThan(firstStats.preGainPeak, 0.3)
+
+        try recorder.startRecording()
+        XCTAssertNil(recorder.lastSessionStats, "新一场开始后上一场的统计必须清掉")
+        XCTAssertTrue(waitForSamples(collector, atLeast: first.count + 15_000, timeout: 5.0),
+                      "实际 \(collector.count)")
+        let second = recorder.stopRecording()
+        let secondStats = try XCTUnwrap(recorder.lastSessionStats)
+        XCTAssertEqual(secondStats.sampleCount, second.count, "第二场只统计自己的样本")
+        XCTAssertEqual(secondStats.nonZeroCount, 0)
+        XCTAssertEqual(secondStats.preGainPeak, 0)
+    }
+
+    // MARK: - #13 未 stop 就再次 start：内部收掉的旧场统计不得留到新场
+
+    func test13_restartWithoutStop_statsStayNilUntilStop() throws {
+        let recorder = makeRecorder { SyntheticMicBackend() }
+
+        let collector = SampleCollector()
+        recorder.onSamplesCaptured = { collector.record($0) }
+
+        try recorder.startRecording()
+        XCTAssertTrue(waitForSamples(collector, atLeast: 15_000, timeout: 5.0),
+                      "实际 \(collector.count)")
+
+        try recorder.startRecording()
+        XCTAssertNil(recorder.lastSessionStats, "重复 start 后仍处于会话中，应为 nil")
+
+        let samples = recorder.stopRecording()
+        let stats = try XCTUnwrap(recorder.lastSessionStats)
+        XCTAssertEqual(stats.sampleCount, samples.count)
     }
 }
 

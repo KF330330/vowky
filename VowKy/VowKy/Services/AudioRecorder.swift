@@ -7,13 +7,23 @@ import AVFoundation
 /// 2026-09-02 实锤 AVAudioEngine 的 inputNode 首次绑定存在框架内部锁序反转，会把整个 App 卡死。
 /// 另加看门狗：后端 start/stop 都在控制队列上执行、主线程只做有界等待，超时即放弃该后端
 /// （generation 自增让迟到 buffer 全丢）、换新控制队列，并通过 onWedged 上报。
-final class AudioRecorder: AudioRecorderProtocol {
+final class AudioRecorder: AudioRecorderProtocol, MicCaptureStatsProviding, MicDigitalZeroReporting {
 
     private var recordedSamples: [Float] = []
     private let lock = NSLock()
     /// tap 回调只做 downmix/重采样后立刻把样本切到这条串行队列；
     /// 聚合、备份写盘、下游回调都不在 AVAudioEngine 实时线程上跑，且 FIFO 保序。
     private let processingQueue = DispatchQueue(label: "com.vowky.audio.processing")
+
+    /// 仅在 processingQueue 上访问；每场 start 新建，stop 时取走统计后置 nil。只统计、不改样本。
+    private var signalChain: MicSignalChain?
+
+    private var _lastSessionStats: MicCaptureStats?
+    /// 跨线程读安全（lock 保护）；会话进行中为 nil，stop 排空后才写入本场统计
+    var lastSessionStats: MicCaptureStats? {
+        lock.lock(); defer { lock.unlock() }
+        return _lastSessionStats
+    }
 
     /// Optional backup service for content protection
     var backupService: AudioBackupProtocol?
@@ -25,6 +35,8 @@ final class AudioRecorder: AudioRecorderProtocol {
         return _audioLevel
     }
     var onSamplesCaptured: (([Float]) -> Void)?
+    /// 数字全零状态翻转时在 processingQueue 上回调（紧跟同一批样本的 onSamplesCaptured 之后）
+    var onMicDigitalZeroChange: ((MicDigitalZeroEvent) -> Void)?
 
     private var _isPaused = false
     /// 跨线程读安全（主线程写 / tap 实时线程读）
@@ -71,13 +83,21 @@ final class AudioRecorder: AudioRecorderProtocol {
     /// 看门狗超时后在主队列回调一次；phase ∈ {"start","stop"}。
     var onWedged: ((String) -> Void)?
 
-    /// 默认后端工厂。DEBUG 下 VOWKY_DEBUG_WEDGE=start|stop 返回故意卡死的后端，供端到端验证看门狗。
+    /// 默认后端工厂。DEBUG 下 VOWKY_DEBUG_WEDGE=start|stop 返回故意卡死的后端，供端到端验证看门狗；
+    /// VOWKY_DEBUG_MIC_FAULT=zero|attenuate32|zeroAfter10 返回改写样本的后端，供端到端复现麦克风故障。
     static let defaultBackendFactory: BackendFactory = {
         let session = MicCaptureSession()
         #if DEBUG
         if let wedge = ProcessInfo.processInfo.environment["VOWKY_DEBUG_WEDGE"],
            wedge == "start" || wedge == "stop" {
+            // 卡死模拟优先，不与故障注入叠加
+            CrashLogger.log("[Debug] micFault=none")
             return DebugHangingMicBackend(wrapping: session, hangOn: wedge)
+        }
+        let micFault = DebugMicFault.parse(ProcessInfo.processInfo.environment["VOWKY_DEBUG_MIC_FAULT"])
+        CrashLogger.log("[Debug] micFault=\(micFault?.label ?? "none")")
+        if let micFault {
+            return DebugFaultMicBackend(wrapping: session, fault: micFault)
         }
         #endif
         return session
@@ -105,6 +125,9 @@ final class AudioRecorder: AudioRecorderProtocol {
         var monoInputFormat: AVAudioFormat?
         var sampleRate: Double = 0
         var didLogFailure = false
+        /// 多声道诊断：本场已收到的帧数，满 2 s 后记一次各声道 RMS
+        var capturedFrames = 0
+        var didLogPerChannelRMS = false
     }
 
     private final class ErrorBox {
@@ -134,6 +157,10 @@ final class AudioRecorder: AudioRecorderProtocol {
 
     func startRecording() throws {
         NSLog("[VowKy][Audio] startRecording() called")
+        lock.lock()
+        _lastSessionStats = nil
+        lock.unlock()
+
         // Support VOWKY_TEST_AUDIO env var for testing
         if let testAudioDir = ProcessInfo.processInfo.environment["VOWKY_TEST_AUDIO"] {
             try startFromTestAudio(directory: testAudioDir)
@@ -185,12 +212,17 @@ final class AudioRecorder: AudioRecorderProtocol {
         recordedSamples = []
         _audioLevel = 0
         _isPaused = false
+        // 上面「重复 start」收掉旧后端时会写入旧场统计，新场开始后必须重新为 nil
+        _lastSessionStats = nil
         generation += 1
         let gen = generation
         let queue = controlQueue
         let newBackend = backendFactory()
         backend = newBackend
         lock.unlock()
+
+        // 后端起来之前把本场信号链就位，首个 buffer 就能被统计
+        processingQueue.sync { self.signalChain = MicSignalChain() }
 
         let conversion = ConversionState()
         let box = ErrorBox()
@@ -252,15 +284,25 @@ final class AudioRecorder: AudioRecorderProtocol {
             wedge(phase: "stop", generation: gen, backend: activeBackend)
         }
 
-        // 排空处理队列：确保所有已捕获的 buffer 都完成聚合与备份写盘，避免截尾
-        processingQueue.sync {}
+        // 排空处理队列：确保所有已捕获的 buffer 都完成聚合与备份写盘，避免截尾；
+        // 同一道屏障里取走本场信号链的统计（信号链只在 processingQueue 上访问）
+        let sessionStats: MicCaptureStats? = processingQueue.sync {
+            let stats = self.signalChain?.stats
+            self.signalChain = nil
+            return stats
+        }
 
         lock.lock()
         let samples = recordedSamples
         recordedSamples = []
         _audioLevel = 0
         _isPaused = false
+        _lastSessionStats = sessionStats
         lock.unlock()
+
+        if let sessionStats {
+            CrashLogger.log("[Audio] micStats: samples=\(sessionStats.sampleCount) nonZero=\(sessionStats.nonZeroCount) peak=\(String(format: "%.6f", sessionStats.preGainPeak))")
+        }
 
         // 统计音频采样信息，帮助诊断是否录到有效音频（单次遍历，不建中间数组）
         var maxVal: Float = 0
@@ -302,6 +344,8 @@ final class AudioRecorder: AudioRecorderProtocol {
             return
         }
 
+        logPerChannelRMSIfDue(buffer, state: state)
+
         if state.converter == nil || state.sampleRate != buffer.format.sampleRate {
             guard let monoFormat = AVAudioFormat(
                 commonFormat: .pcmFormatFloat32,
@@ -323,6 +367,27 @@ final class AudioRecorder: AudioRecorderProtocol {
 
         guard let converter = state.converter, let monoInputFormat = state.monoInputFormat else { return }
         processBuffer(buffer, converter: converter, monoInputFormat: monoInputFormat, targetFormat: targetFormat)
+    }
+
+    /// 多声道诊断（只读不改）：每场会话收满 2 s 后，对当时这个 buffer 记一次各声道 RMS，
+    /// 用来判断 3 声道原始模式下是否「一路有声、其余死路」。
+    private func logPerChannelRMSIfDue(_ buffer: AVAudioPCMBuffer, state: ConversionState) {
+        let frameLength = Int(buffer.frameLength)
+        state.capturedFrames += frameLength
+        let channelCount = Int(buffer.format.channelCount)
+        guard channelCount > 1, !state.didLogPerChannelRMS, frameLength > 0,
+              Double(state.capturedFrames) >= 2 * buffer.format.sampleRate,
+              let data = buffer.floatChannelData else { return }
+        state.didLogPerChannelRMS = true
+        let perChannel = (0..<channelCount).map { channel -> String in
+            var sumOfSquares: Float = 0
+            for i in 0..<frameLength {
+                let value = data[channel][i]
+                sumOfSquares += value * value
+            }
+            return String(format: "%.6f", sqrt(sumOfSquares / Float(frameLength)))
+        }
+        CrashLogger.log("[Audio] perChannelRMS ch=\(channelCount): [\(perChannel.joined(separator: ", "))]")
     }
 
     /// 后端调用超时：放弃它（不再等、不再收它的样本），换新控制队列，上报主队列。
@@ -413,6 +478,8 @@ final class AudioRecorder: AudioRecorderProtocol {
         // 实时 tap 线程到此为止：加锁、数组扩容、磁盘写全部转移到串行队列
         processingQueue.async { [weak self] in
             guard let self else { return }
+            // 与下面送往 recordedSamples / 备份 / 下游的是同一份样本，只统计、不改写
+            let zeroEvent = self.signalChain?.ingest(samples)
             let rms = self.computeRMS(samples)
 
             self.lock.lock()
@@ -423,6 +490,11 @@ final class AudioRecorder: AudioRecorderProtocol {
             // Write to backup file for content protection
             self.backupService?.appendSamples(samples)
             self.onSamplesCaptured?(samples)
+
+            if let zeroEvent {
+                CrashLogger.log("[Audio] micDigitalZero: \(zeroEvent)")
+                self.onMicDigitalZeroChange?(zeroEvent)
+            }
         }
     }
 

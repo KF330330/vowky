@@ -278,4 +278,90 @@ final class DebugHangingMicBackend: MicCaptureBackend {
         inner.stop()
     }
 }
+
+/// 环境变量 VOWKY_DEBUG_MIC_FAULT：在麦克风样本进入 AudioRecorder 之前改写，供端到端复现
+/// 2026-10-09 的两类故障——「数字全零」与「弱信号」（内置麦被切成 3 声道原始模式，电平低约 30 dB）。
+enum DebugMicFault: Equatable {
+    /// 全部样本置 0
+    case zero
+    /// 衰减 db 分贝（样本 × 10^(−db/20)）
+    case attenuate(db: Float)
+    /// 本场会话开始 seconds 秒之后的样本置 0
+    case zeroAfter(seconds: Double)
+
+    /// 只认 "zero" / "attenuate32" / "zeroAfter10"，其余（含 nil）返回 nil。
+    static func parse(_ raw: String?) -> DebugMicFault? {
+        switch raw {
+        case "zero": return .zero
+        case "attenuate32": return .attenuate(db: 32)
+        case "zeroAfter10": return .zeroAfter(seconds: 10)
+        default: return nil
+        }
+    }
+
+    /// 日志标签，与环境变量取值一致
+    var label: String {
+        switch self {
+        case .zero: return "zero"
+        case .attenuate(let db): return "attenuate\(Int(db))"
+        case .zeroAfter(let seconds): return "zeroAfter\(Int(seconds))"
+        }
+    }
+}
+
+/// 包住真实后端，转发前原地改写 floatChannelData（所有声道、frameLength 之内）。
+final class DebugFaultMicBackend: MicCaptureBackend {
+    private let inner: MicCaptureBackend
+    private let fault: DebugMicFault
+    /// 本场已收到的帧数：start 时归零，之后只在 inner 的回调队列（串行）上访问
+    private var framesSeen = 0
+
+    init(wrapping inner: MicCaptureBackend, fault: DebugMicFault) {
+        self.inner = inner
+        self.fault = fault
+    }
+
+    var nativeFormat: AVAudioFormat? { inner.nativeFormat }
+
+    func start(onBuffer: @escaping (AVAudioPCMBuffer) -> Void) throws {
+        framesSeen = 0
+        try inner.start(onBuffer: { [self] buffer in
+            apply(to: buffer)
+            onBuffer(buffer)
+        })
+    }
+
+    func stop() {
+        inner.stop()
+    }
+
+    private func apply(to buffer: AVAudioPCMBuffer) {
+        let frames = Int(buffer.frameLength)
+        guard frames > 0, let data = buffer.floatChannelData else { return }
+        let channels = Int(buffer.format.channelCount)
+        let firstFrame = framesSeen
+        framesSeen += frames
+
+        switch fault {
+        case .zero:
+            for channel in 0..<channels {
+                memset(data[channel], 0, frames * MemoryLayout<Float>.size)
+            }
+        case .attenuate(let db):
+            let gain = powf(10, -db / 20)
+            for channel in 0..<channels {
+                for i in 0..<frames {
+                    data[channel][i] *= gain
+                }
+            }
+        case .zeroAfter(let seconds):
+            let zeroFromFrame = Int((seconds * buffer.format.sampleRate).rounded())
+            let offset = max(0, zeroFromFrame - firstFrame)
+            guard offset < frames else { return }
+            for channel in 0..<channels {
+                memset(data[channel] + offset, 0, (frames - offset) * MemoryLayout<Float>.size)
+            }
+        }
+    }
+}
 #endif

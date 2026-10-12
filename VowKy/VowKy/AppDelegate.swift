@@ -19,6 +19,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             CrashLogger.log("[CrashLoop] Detected! Resetting hotkey and deleting backup")
             HotkeyConfig.resetToDefault()
             deleteBackupFile()
+            // 崩溃环里绝不再自动开录
+            RecordingAutoRestartStore.clear()
             showCrashLoopAlert()
         }
 

@@ -7,6 +7,8 @@ final class RecordingTranscriptionViewModelTests: XCTestCase {
     private var appState: AppState!
     private var mockRecorder: MockAudioRecorder!
     private var mockFinalRecognizer: MockSpeechRecognizer!
+    private var selfHealSuiteName: String!
+    private var selfHealDefaults: UserDefaults!
 
     override func setUp() {
         super.setUp()
@@ -21,10 +23,18 @@ final class RecordingTranscriptionViewModelTests: XCTestCase {
             audioRecorder: mockRecorder,
             permissionChecker: MockPermissionChecker()
         )
+        // 自愈缝一律指向测试专用 defaults：节流时间戳与自动开录标记绝不写进用户真实偏好
+        selfHealSuiteName = "recording.vm.selfheal.test.\(UUID().uuidString)"
+        selfHealDefaults = UserDefaults(suiteName: selfHealSuiteName)!
+        appState.selfHealDefaults = selfHealDefaults
+        appState.selfHealRelaunch = { XCTFail("未注入的重启不应发生") }
     }
 
     override func tearDown() {
         try? FileManager.default.removeItem(at: tempDir)
+        selfHealDefaults.removePersistentDomain(forName: selfHealSuiteName)
+        selfHealDefaults = nil
+        selfHealSuiteName = nil
         appState = nil
         mockRecorder = nil
         mockFinalRecognizer = nil
@@ -836,6 +846,294 @@ final class RecordingTranscriptionViewModelTests: XCTestCase {
         lateReport(true)
         try await Task.sleep(nanoseconds: 120_000_000)
         XCTAssertFalse(viewModel.systemAudioSilenceWarning, "取消后迟到的上报同样要被挡住")
+    }
+
+    // MARK: - 麦克风数字全零（录音窗）
+    // 自愈缝已在 setUp 指向测试专用 defaults；会触发重启的用例一律用 expectation 接住 selfHealRelaunch。
+
+    /// 一次性读出重启前写下的「自动重新开录」标记。
+    private func consumeAutoRestartMarker() -> RecordingAudioSource? {
+        RecordingAutoRestartStore.consume(now: Date(), defaults: selfHealDefaults)
+    }
+
+    private func wavFilesInTempDir() throws -> [String] {
+        try FileManager.default.contentsOfDirectory(atPath: tempDir.path).filter { $0.hasSuffix(".wav") }
+    }
+
+    func testMicZeroAtStart_discardsEmptyRecordingAndRelaunchesWithSameSource() async throws {
+        mockRecorder.samplesToEmitOnStart = [[0, 0, 0]]
+        let viewModel = makeViewModel()
+        viewModel.setAudioSource(.microphone, persist: false)
+        let relaunched = expectation(description: "relaunch called")
+        appState.selfHealRelaunch = { relaunched.fulfill() }
+
+        viewModel.start()
+        try await waitUntil("recording starts") { viewModel.state == .recording }
+        XCTAssertNotNil(mockRecorder.onMicDigitalZeroChange, "start() 必须把麦克风全零上报接到 VM")
+
+        mockRecorder.onMicDigitalZeroChange?(.detected(neverHadSignal: true))
+        try await waitUntil("empty recording discarded") { viewModel.state == .cancelled }
+
+        XCTAssertEqual(viewModel.statusMessage, L("recording.micZero.autoRelaunching"))
+        XCTAssertNil(viewModel.micZeroWarning)
+        XCTAssertFalse(appState.isRecordingTranscriptionInProgress)
+        XCTAssertTrue(appState.pendingSelfHeal)
+        XCTAssertEqual(appState.pendingRecordingRestartSource, .microphone)
+        XCTAssertNil(mockRecorder.onMicDigitalZeroChange, "cancel 要解除全零上报接线")
+        let contents = try FileManager.default.contentsOfDirectory(atPath: tempDir.path)
+        XCTAssertTrue(contents.isEmpty, "空录音的预备输出要删干净：\(contents)")
+
+        await fulfillment(of: [relaunched], timeout: 4)
+        XCTAssertNotNil(AudioSelfHealStore.loadLastRelaunchAt(defaults: selfHealDefaults))
+        XCTAssertEqual(consumeAutoRestartMarker(), .microphone, "重启标记带上本场来源")
+    }
+
+    func testMicZeroAtStart_throttled_keepsRecordingWithManualRestartWarning() async throws {
+        AudioSelfHealStore.saveLastRelaunchAt(Date().addingTimeInterval(-10), defaults: selfHealDefaults)
+        let viewModel = makeViewModel()
+        viewModel.setAudioSource(.microphone, persist: false)
+        let mustNotRelaunch = expectation(description: "relaunch must not happen")
+        mustNotRelaunch.isInverted = true
+        appState.selfHealRelaunch = { mustNotRelaunch.fulfill() }
+
+        viewModel.start()
+        try await waitUntil("recording starts") { viewModel.state == .recording }
+
+        mockRecorder.onMicDigitalZeroChange?(.detected(neverHadSignal: true))
+        try await waitUntil("manual restart warning") { viewModel.micZeroWarning == .manualRestart }
+        XCTAssertEqual(viewModel.state, .recording, "节流期内不丢弃、继续录")
+        XCTAssertFalse(appState.pendingSelfHeal)
+        XCTAssertEqual(try wavFilesInTempDir().count, 1, "节流时绝不删录音")
+
+        // 节流期内：中途全零同样只能提示手动重启；点修复也不停录
+        mockRecorder.onMicDigitalZeroChange?(.cleared)
+        try await waitUntil("warning clears") { viewModel.micZeroWarning == nil }
+        mockRecorder.onMicDigitalZeroChange?(.detected(neverHadSignal: false))
+        try await waitUntil("manual restart warning again") { viewModel.micZeroWarning == .manualRestart }
+        viewModel.repairMicAndRestartRecording()
+        XCTAssertEqual(viewModel.state, .recording)
+        XCTAssertEqual(viewModel.micZeroWarning, .manualRestart)
+
+        await fulfillment(of: [mustNotRelaunch], timeout: 2)
+        viewModel.cancel()
+    }
+
+    func testMicZeroMidSession_repairSavesFirstThenRelaunchesWithSameSource() async throws {
+        mockRecorder.samplesToEmitOnStart = [[0.1, 0.2, 0.3]]
+        mockFinalRecognizer.recognizeResult = "全零之前的内容"
+        let viewModel = makeViewModel()
+        viewModel.setAudioSource(.microphone, persist: false)
+
+        viewModel.start()
+        try await waitUntil("recording starts") { viewModel.state == .recording }
+
+        mockRecorder.onMicDigitalZeroChange?(.detected(neverHadSignal: false))
+        try await waitUntil("repairable warning") { viewModel.micZeroWarning == .repairable }
+        XCTAssertEqual(viewModel.state, .recording, "麦克风之前有声：绝不自动丢弃")
+        XCTAssertFalse(appState.pendingSelfHeal)
+
+        mockRecorder.onMicDigitalZeroChange?(.cleared)
+        try await waitUntil("warning clears") { viewModel.micZeroWarning == nil }
+
+        mockRecorder.onMicDigitalZeroChange?(.detected(neverHadSignal: false))
+        try await waitUntil("repairable warning again") { viewModel.micZeroWarning == .repairable }
+
+        let relaunched = expectation(description: "relaunch after successful save")
+        appState.selfHealRelaunch = { relaunched.fulfill() }
+        viewModel.repairMicAndRestartRecording()
+
+        XCTAssertEqual(viewModel.state, .finishing)
+        XCTAssertEqual(viewModel.statusMessage, L("recording.micZero.savingThenRelaunch"))
+        XCTAssertNil(viewModel.micZeroWarning)
+        XCTAssertFalse(appState.pendingSelfHeal, "点击时不登记重启：只有保存成功才登记")
+
+        try await waitUntil("recording saved") { viewModel.state == .completed }
+        let output = try XCTUnwrap(viewModel.output)
+        XCTAssertEqual(try String(contentsOf: output.textURL), "全零之前的内容")
+        XCTAssertTrue(FileManager.default.fileExists(atPath: output.audioURL.path))
+
+        await fulfillment(of: [relaunched], timeout: 4)
+        XCTAssertEqual(consumeAutoRestartMarker(), .microphone)
+    }
+
+    func testRepairWhenSaveFails_keepsAudioAndNeverRelaunches() async throws {
+        mockRecorder.samplesToEmitOnStart = [[0.1, 0.2, 0.3]]
+        mockFinalRecognizer.recognizeResult = "终稿"
+        let viewModel = makeViewModel()
+        viewModel.setAudioSource(.microphone, persist: false)
+        let mustNotRelaunch = expectation(description: "relaunch must not happen")
+        mustNotRelaunch.isInverted = true
+        appState.selfHealRelaunch = { mustNotRelaunch.fulfill() }
+
+        viewModel.start()
+        try await waitUntil("recording starts") { viewModel.state == .recording }
+        mockRecorder.onMicDigitalZeroChange?(.detected(neverHadSignal: false))
+        try await waitUntil("repairable warning") { viewModel.micZeroWarning == .repairable }
+
+        // 输出目录改成只读：.wav 句柄早已打开、照常写完；.md 落盘失败
+        let fileManager = FileManager.default
+        try fileManager.setAttributes([.posixPermissions: 0o555], ofItemAtPath: tempDir.path)
+        defer { try? fileManager.setAttributes([.posixPermissions: 0o755], ofItemAtPath: tempDir.path) }
+
+        viewModel.repairMicAndRestartRecording()
+        try await waitUntil("save fails") {
+            if case .failed = viewModel.state { return true }
+            return false
+        }
+
+        guard case .failed(let message) = viewModel.state else { return XCTFail("应为保存失败") }
+        XCTAssertTrue(message.hasPrefix(L("recording.error.saveFailed", "")), message)
+        XCTAssertFalse(appState.pendingSelfHeal, "保存失败绝不登记重启")
+        XCTAssertNil(appState.pendingRecordingRestartSource)
+        XCTAssertFalse(appState.isRecordingTranscriptionInProgress)
+        let wavs = try wavFilesInTempDir()
+        XCTAssertEqual(wavs.count, 1, "已落盘音频必须保留")
+        let samples = try XCTUnwrap(
+            WAVSampleFileWriter.readFloat32Samples(from: tempDir.appendingPathComponent(wavs[0]))
+        )
+        XCTAssertEqual(samples, [Float(0.1), Float(0.2), Float(0.3)])
+
+        await fulfillment(of: [mustNotRelaunch], timeout: 2.5)
+        XCTAssertNil(selfHealDefaults.object(forKey: RecordingAutoRestartStore.Keys.marker))
+    }
+
+    func testMixedSource_systemAlreadyHasContent_micZeroAtStartNeverDiscards() async throws {
+        guard #available(macOS 14.4, *) else { throw XCTSkip("系统声音一路需要 macOS 14.4+") }
+        // 走真的 CompositeAudioRecorder：系统一路先录到会议内容，麦克风一路随后报「开头即全零」
+        let micRecorder = MockAudioRecorder()
+        let systemRecorder = MockAudioRecorder()
+        systemRecorder.samplesToEmitOnStart = [[0.2, -0.2, 0.2]]
+        let composite = CompositeAudioRecorder(micRecorder: micRecorder, systemRecorder: systemRecorder)
+        let viewModel = makeViewModel(recorderFactory: { _ in composite })
+        viewModel.setAudioSource(.mixed, persist: false)
+        let mustNotRelaunch = expectation(description: "relaunch must not happen")
+        mustNotRelaunch.isInverted = true
+        appState.selfHealRelaunch = { mustNotRelaunch.fulfill() }
+
+        viewModel.start()
+        try await waitUntil("recording starts") { viewModel.state == .recording }
+        XCTAssertNotNil(composite.onMicDigitalZeroChange, "混合模式同样要接线")
+
+        micRecorder.onMicDigitalZeroChange?(.detected(neverHadSignal: true))
+        try await waitUntil("repairable warning") { viewModel.micZeroWarning == .repairable }
+
+        XCTAssertEqual(viewModel.state, .recording, "系统一路已有内容：绝不自动丢弃")
+        XCTAssertFalse(appState.pendingSelfHeal)
+        XCTAssertEqual(try wavFilesInTempDir().count, 1, "预备输出必须还在")
+
+        await fulfillment(of: [mustNotRelaunch], timeout: 2)
+        viewModel.cancel()
+    }
+
+    func testMicZeroWhilePaused_onlyWarnsNeverDiscards() async throws {
+        let viewModel = makeViewModel()
+        viewModel.setAudioSource(.microphone, persist: false)
+
+        viewModel.start()
+        try await waitUntil("recording starts") { viewModel.state == .recording }
+        viewModel.pause()
+
+        mockRecorder.onMicDigitalZeroChange?(.detected(neverHadSignal: true))
+        try await waitUntil("warning while paused") { viewModel.micZeroWarning == .repairable }
+        XCTAssertEqual(viewModel.state, .paused, "只有录音中才自动丢弃")
+        XCTAssertFalse(appState.pendingSelfHeal)
+
+        viewModel.cancel()
+    }
+
+    func testLateMicZeroReportAfterStopIsIgnoredAndDetached() async throws {
+        mockRecorder.samplesToEmitOnStart = [[0.1, 0.2, 0.3]]
+        mockFinalRecognizer.recognizeResult = "终稿"
+        let viewModel = makeViewModel()
+        viewModel.setAudioSource(.microphone, persist: false)
+
+        viewModel.start()
+        try await waitUntil("recording starts") { viewModel.state == .recording }
+        let lateReport = try XCTUnwrap(mockRecorder.onMicDigitalZeroChange)
+
+        viewModel.stop()
+        XCTAssertNil(mockRecorder.onMicDigitalZeroChange, "stop 必须解除全零上报接线")
+
+        lateReport(.detected(neverHadSignal: true))
+        try await Task.sleep(nanoseconds: 120_000_000)
+        XCTAssertNil(viewModel.micZeroWarning, "stop 之后迟到的上报不得点亮告警")
+        XCTAssertFalse(appState.pendingSelfHeal, "stop 之后迟到的上报不得触发自愈")
+
+        try await waitUntil("recording transcription completes") { viewModel.state == .completed }
+        XCTAssertNil(viewModel.micZeroWarning)
+    }
+
+    func testLateMicZeroReportAfterCancelIsIgnoredAndDetached() async throws {
+        let viewModel = makeViewModel()
+        viewModel.setAudioSource(.microphone, persist: false)
+
+        viewModel.start()
+        try await waitUntil("recording starts") { viewModel.state == .recording }
+        let lateReport = try XCTUnwrap(mockRecorder.onMicDigitalZeroChange)
+
+        viewModel.cancel()
+        XCTAssertNil(mockRecorder.onMicDigitalZeroChange, "cancel 也要解除接线")
+
+        lateReport(.detected(neverHadSignal: true))
+        try await Task.sleep(nanoseconds: 120_000_000)
+        XCTAssertNil(viewModel.micZeroWarning)
+        XCTAssertNil(viewModel.statusMessage)
+        XCTAssertEqual(viewModel.state, .cancelled)
+        XCTAssertFalse(appState.pendingSelfHeal)
+    }
+
+    func testMicZeroReportingDetachedOnFail() async throws {
+        mockFinalRecognizer.isReady = false
+        let viewModel = makeViewModel()
+
+        viewModel.start()
+        XCTAssertNotNil(mockRecorder.onMicDigitalZeroChange)
+        try await waitUntil("model load failure") {
+            if case .failed = viewModel.state { return true }
+            return false
+        }
+        XCTAssertNil(mockRecorder.onMicDigitalZeroChange, "fail 也要解除接线")
+        XCTAssertNil(viewModel.micZeroWarning)
+    }
+
+    func testStartAfterSelfHeal_usesGivenSourceAndShowsNote() async throws {
+        var requestedSources: [RecordingAudioSource] = []
+        let micRecorder = mockRecorder!
+        let viewModel = makeViewModel(recorderFactory: { source in
+            requestedSources.append(source)
+            return micRecorder
+        })
+        viewModel.setAudioSource(.microphone, persist: false)
+
+        viewModel.startAfterSelfHeal(source: .system)
+
+        XCTAssertEqual(viewModel.audioSource, .system)
+        XCTAssertEqual(requestedSources, [.system], "按重启前的同一来源开录")
+        XCTAssertEqual(viewModel.selfHealNote, L("recording.note.micAutoRepaired"))
+        try await waitUntil("recording starts") { viewModel.state == .recording }
+        XCTAssertEqual(viewModel.selfHealNote, L("recording.note.micAutoRepaired"))
+
+        // 再次全零时「已自动修复」不能和告警同时挂着
+        micRecorder.onMicDigitalZeroChange?(.detected(neverHadSignal: false))
+        try await waitUntil("repairable warning") { viewModel.micZeroWarning == .repairable }
+        XCTAssertNil(viewModel.selfHealNote)
+
+        viewModel.cancel()
+        viewModel.start()
+        XCTAssertNil(viewModel.selfHealNote, "普通 start 不带说明")
+        viewModel.cancel()
+    }
+
+    func testStartAfterSelfHeal_rejectedStart_showsNoNote() {
+        XCTAssertNil(appState.beginFileTranscription())
+        let viewModel = makeViewModel()
+
+        viewModel.startAfterSelfHeal(source: .microphone)
+
+        XCTAssertEqual(viewModel.state, .idle)
+        XCTAssertNil(viewModel.selfHealNote, "没真开录就不能显示「已自动修复」")
+        XCTAssertEqual(viewModel.statusMessage, L("appState.error.fileTranscribingBusy"))
+        appState.endFileTranscription()
     }
 
     // MARK: - 录音中改文件名

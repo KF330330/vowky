@@ -82,6 +82,22 @@ final class RecordingTranscriptionViewModel: ObservableObject {
     /// 混合模式下麦克风会照常驱动波形和转写，不给可见告警用户看不出系统声一路已失效。
     @Published private(set) var systemAudioSilenceWarning = false
 
+    // MARK: 麦克风数字全零
+
+    enum MicZeroWarning {
+        /// 可「修复并重新开始录音」（先保存本次录音，保存成功后才重启）
+        case repairable
+        /// 自愈在节流期内，只能提示用户手动退出重开
+        case manualRestart
+    }
+
+    /// 麦克风连续 3 s 精确全零时的告警（开头即全零且整场无任何信号时直接自动修复，不走这里）；收到非零样本自动消退。
+    @Published private(set) var micZeroWarning: MicZeroWarning?
+    /// 自愈重启后自动重新开录的说明（下次 start 清空）。
+    @Published private(set) var selfHealNote: String?
+    /// 用户点了「修复并重新开始录音」：只有 complete() 保存成功才登记重启，其余收尾路径一律清掉。
+    private var restartAfterSuccessfulSave = false
+
     // MARK: 字幕浮窗
 
     @Published private(set) var subtitleEnabled: Bool =
@@ -410,7 +426,21 @@ final class RecordingTranscriptionViewModel: ObservableObject {
                 }
             }
         }
+        // 麦克风全零上报：同样的会话 ID + 接收窗口守卫（回调在录音器处理队列上，不在主线程）
+        micZeroWarning = nil
+        if let reporter = audioRecorder as? MicDigitalZeroReporting {
+            reporter.onMicDigitalZeroChange = { [weak self] event in
+                Task { @MainActor in
+                    guard let self,
+                          self.activeOperationID == operationID,
+                          self.acceptsSystemAudioSilenceReports else { return }
+                    self.handleMicDigitalZero(event, operationID: operationID)
+                }
+            }
+        }
         statusMessage = nil
+        selfHealNote = nil
+        restartAfterSuccessfulSave = false
         transcriptText = ""
         output = nil
         recoveredAudioURL = nil
@@ -459,14 +489,17 @@ final class RecordingTranscriptionViewModel: ObservableObject {
         _ = audioRecorder.stopRecording()
         audioRecorder.onSamplesCaptured = nil
         (audioRecorder as? SystemAudioSilenceReporting)?.onSystemAudioSilenceChange = nil
+        (audioRecorder as? MicDigitalZeroReporting)?.onMicDigitalZeroChange = nil
         sampleContinuation?.finish()
         sampleContinuation = nil
         systemAudioSilenceWarning = false
+        micZeroWarning = nil
     }
 
     func cancel() {
         guard canCancel else { return }
 
+        restartAfterSuccessfulSave = false
         recoveredAudioURL = nil
         let preparedOutput = activePreparedOutput
         activeOperationID = nil
@@ -480,9 +513,11 @@ final class RecordingTranscriptionViewModel: ObservableObject {
         }
         audioRecorder.onSamplesCaptured = nil
         (audioRecorder as? SystemAudioSilenceReporting)?.onSystemAudioSilenceChange = nil
+        (audioRecorder as? MicDigitalZeroReporting)?.onMicDigitalZeroChange = nil
         sampleContinuation?.finish()
         sampleContinuation = nil
         systemAudioSilenceWarning = false
+        micZeroWarning = nil
         stopTimer()
         resetFinalizationState()
         deletePreparedOutput(preparedOutput)
@@ -676,6 +711,59 @@ final class RecordingTranscriptionViewModel: ObservableObject {
         audioSource = source
         if persist {
             RecordingAudioSourceStore.save(source)
+        }
+    }
+
+    // MARK: - 麦克风数字全零
+
+    /// 只有「整场所有声源都还没有过任何真实信号」且正在录音时才自动丢弃并重启；
+    /// 麦克风之前有声、或混合模式下系统一路已录到内容时绝不自动丢弃，只亮告警。
+    private func handleMicDigitalZero(_ event: MicDigitalZeroEvent, operationID: UUID) {
+        guard isActive(operationID) else { return }
+        switch event {
+        case .cleared:
+            micZeroWarning = nil
+        case .detected(let neverHadSignal):
+            // 「已自动修复」与全零告警不能同时挂着
+            selfHealNote = nil
+            guard neverHadSignal, state == .recording else {
+                micZeroWarning = appState.isAudioSelfHealAvailable ? .repairable : .manualRestart
+                return
+            }
+            let outcome = appState.requestAudioSelfHeal(
+                reason: .recordingDigitalZero(atStart: true),
+                restartRecordingSource: activeAudioSource
+            )
+            if outcome == .throttled {
+                micZeroWarning = .manualRestart
+                return
+            }
+            CrashLogger.log("[Recording] mic digital zero at start — discarding empty recording, self-heal \(outcome)")
+            // 空录音没有任何内容：删预备输出、结束会话（endRecordingTranscription 放行重启）
+            cancel()
+            statusMessage = L("recording.micZero.autoRelaunching")
+        }
+    }
+
+    /// 「修复并重新开始录音」：先正常保存本次录音，**只有保存成功**（complete 成功分支）才登记重启；
+    /// 保存失败 / 失败 / 取消都不重启，窗口、提示与已落盘音频原样保留。
+    func repairMicAndRestartRecording() {
+        guard canStop else { return }
+        guard appState.isAudioSelfHealAvailable else {
+            micZeroWarning = .manualRestart
+            return
+        }
+        restartAfterSuccessfulSave = true
+        stop()
+        statusMessage = L("recording.micZero.savingThenRelaunch")
+    }
+
+    /// 自愈重启后由 AppState 启动钩子调用：以重启前的同一来源自动重新开录（不改用户记住的来源偏好）。
+    func startAfterSelfHeal(source: RecordingAudioSource) {
+        setAudioSource(source, persist: false)
+        start()
+        if state == .loadingModel {
+            selfHealNote = L("recording.note.micAutoRepaired")
         }
     }
 
@@ -1137,7 +1225,22 @@ final class RecordingTranscriptionViewModel: ObservableObject {
                 translationCoordinator?.ingestFinal(segments: lastFinalSegments)
                 scheduleBilingualTranscriptSave()
             }
+
+            // 「修复并重新开始录音」：文稿已落盘才登记重启。必须赶在下面
+            // clearActiveOperation → endRecordingTranscription 之前，回到空闲时重启才会生效。
+            if restartAfterSuccessfulSave {
+                restartAfterSuccessfulSave = false
+                let outcome = appState.requestAudioSelfHeal(
+                    reason: .recordingDigitalZero(atStart: false),
+                    restartRecordingSource: activeAudioSource
+                )
+                if outcome == .throttled {
+                    statusMessage = L("recording.micZero.manualRestartWarning")
+                }
+            }
         } catch {
+            // 保存失败绝不重启：窗口、失败提示与已落盘音频都要留给用户
+            restartAfterSuccessfulSave = false
             state = .failed(L("recording.error.saveFailed", error.localizedDescription))
         }
 
@@ -1156,6 +1259,7 @@ final class RecordingTranscriptionViewModel: ObservableObject {
 
     private func completeCancellation(operationID: UUID) {
         guard isActive(operationID) else { return }
+        restartAfterSuccessfulSave = false
         resetFinalizationState()
         deletePreparedOutput(activePreparedOutput)
         state = .cancelled
@@ -1164,6 +1268,7 @@ final class RecordingTranscriptionViewModel: ObservableObject {
 
     private func fail(operationID: UUID, message: String) {
         guard isActive(operationID) else { return }
+        restartAfterSuccessfulSave = false
         stopTimer()
         resetFinalizationState()
         if state == .recording || state == .paused || state == .finishing {
@@ -1171,9 +1276,11 @@ final class RecordingTranscriptionViewModel: ObservableObject {
         }
         audioRecorder.onSamplesCaptured = nil
         (audioRecorder as? SystemAudioSilenceReporting)?.onSystemAudioSilenceChange = nil
+        (audioRecorder as? MicDigitalZeroReporting)?.onMicDigitalZeroChange = nil
         sampleContinuation?.finish()
         sampleContinuation = nil
         systemAudioSilenceWarning = false
+        micZeroWarning = nil
         // 失败时保留音频，仅清理空的 txt；引擎的 defer 已经 finalize 过 wav header。
         let prepared = activePreparedOutput
         if let prepared {

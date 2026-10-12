@@ -336,6 +336,12 @@
 "recording.error.systemAudioPermissionDenied" = "Cannot record system audio: allow VowKy in System Settings → Privacy & Security → Screen & System Audio Recording, then start again";
 "recording.error.systemAudioTapFailed" = "System audio capture failed to initialize (error %lld). If the recording permission was denied, allow VowKy in System Settings → Privacy & Security → Screen & System Audio Recording and start again, or use the Microphone source";
 "recording.systemAudio.silenceWarning" = "No system audio detected: it may not be authorized, or nothing is playing. If never authorized, allow VowKy in System Settings → Privacy & Security → Screen & System Audio Recording";
+"recording.micZero.autoRelaunching" = "No microphone data. VowKy is repairing itself and will restart recording…";
+"recording.micZero.midSessionWarning" = "The microphone stopped delivering audio (all zeros).";
+"recording.micZero.repairButton" = "Repair & Restart Recording";
+"recording.micZero.manualRestartWarning" = "The microphone is delivering only zeros. Check the input device or hardware mute; if it persists, quit and reopen VowKy.";
+"recording.micZero.savingThenRelaunch" = "Saving this recording; VowKy will then restart and resume recording…";
+"recording.note.micAutoRepaired" = "VowKy repaired the microphone and restarted recording.";
 
 /* Quit overlay */
 "recording.quitOverlay.title" = "VowKy is saving the recording and finishing transcription...";
@@ -490,6 +496,8 @@
 "audioRecorder.error.startTimedOut" = "Microphone start timed out — the system audio service is not responding";
 "appState.error.audioWedgedRelaunching" = "The audio system stopped responding — VowKy will restart shortly to recover";
 "appState.error.audioWedgedManualRestart" = "The audio system stopped responding — please quit and reopen VowKy";
+"appState.error.micZeroRelaunching" = "Microphone data is invalid (all zeros). VowKy will restart itself to recover.";
+"appState.error.micZeroManualRestart" = "Microphone data is invalid (all zeros). Please quit and reopen VowKy.";
 
 /* AppDelegate alerts */
 "alert.recovery.title" = "Unfinished recording detected";

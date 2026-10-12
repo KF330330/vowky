@@ -4,7 +4,7 @@ import Foundation
 /// 麦克风一路传**新建的** `AudioRecorder()` 实例而不是共享单例——共享单例是热键听写在用的,
 /// 给它加状态就是碰红线;新实例复用已验证的权限/下混/重采样/暂停语义,且 backupService 为 nil 不写备份。
 @available(macOS 14.4, *)
-final class CompositeAudioRecorder: AudioRecorderProtocol, SystemAudioSilenceReporting {
+final class CompositeAudioRecorder: AudioRecorderProtocol, SystemAudioSilenceReporting, MicDigitalZeroReporting {
 
     private var micRecorder: AudioRecorderProtocol
     private var systemRecorder: AudioRecorderProtocol
@@ -14,6 +14,8 @@ final class CompositeAudioRecorder: AudioRecorderProtocol, SystemAudioSilenceRep
     private let processingQueue = DispatchQueue(label: "com.vowky.audio.composite")
     /// 只在 processingQueue 上访问。每次 start 全新建(不跨会话残留)。
     private var mixer = StreamFIFOMixer(streamCount: 2)
+    /// 只在 processingQueue 上访问。系统声音一路本场出现过任一非零样本即置 true,每次 start 重置。
+    private var systemHadSignal = false
 
     private var recordedSamples: [Float] = []
     private var _isPaused = false
@@ -23,6 +25,9 @@ final class CompositeAudioRecorder: AudioRecorderProtocol, SystemAudioSilenceRep
 
     var onSamplesCaptured: (([Float]) -> Void)?
     var onSystemAudioSilenceChange: ((Bool) -> Void)?
+    /// 只转发**麦克风一路**的全零事件,在本类 processingQueue 上回调。
+    /// `.detected(neverHadSignal: true)` 语义为「整场录音所有声源都还没有过任何真实信号」。
+    var onMicDigitalZeroChange: ((MicDigitalZeroEvent) -> Void)?
 
     init(micRecorder: AudioRecorderProtocol, systemRecorder: AudioRecorderProtocol) {
         self.micRecorder = micRecorder
@@ -36,6 +41,9 @@ final class CompositeAudioRecorder: AudioRecorderProtocol, SystemAudioSilenceRep
         }
         (self.systemRecorder as? SystemAudioSilenceReporting)?.onSystemAudioSilenceChange = { [weak self] silent in
             self?.onSystemAudioSilenceChange?(silent)
+        }
+        (self.micRecorder as? MicDigitalZeroReporting)?.onMicDigitalZeroChange = { [weak self] event in
+            self?.forwardMicDigitalZero(event)
         }
     }
 
@@ -54,7 +62,10 @@ final class CompositeAudioRecorder: AudioRecorderProtocol, SystemAudioSilenceRep
         recordedSamples = []
         _isPaused = false
         lock.unlock()
-        processingQueue.sync { mixer = StreamFIFOMixer(streamCount: 2) }
+        processingQueue.sync {
+            mixer = StreamFIFOMixer(streamCount: 2)
+            systemHadSignal = false
+        }
 
         // 脆弱的一路先起(失败时无须回滚麦克风);麦克风失败再把系统声音停掉,错误原样上抛。
         try systemRecorder.startRecording()
@@ -109,8 +120,28 @@ final class CompositeAudioRecorder: AudioRecorderProtocol, SystemAudioSilenceRep
     private func ingest(streamIndex: Int, samples: [Float]) {
         processingQueue.async { [weak self] in
             guard let self else { return }
+            if streamIndex == CompositeAudioRecorder.systemStreamIndex, !self.systemHadSignal,
+               samples.contains(where: { $0 != 0 }) {
+                self.systemHadSignal = true
+            }
             self.mixer.push(streamIndex: streamIndex, samples: samples)
             self.emit(self.mixer.drainMixed())
+        }
+    }
+
+    /// 麦克风全零事件一律投到本类队列再转发:与两路样本同队列,`systemHadSignal` 读写不需要加锁。
+    /// 系统声音一路已录到内容时,把 `neverHadSignal` 改写为 false——会议对方的内容绝不能被当成空录音丢弃。
+    private func forwardMicDigitalZero(_ event: MicDigitalZeroEvent) {
+        processingQueue.async { [weak self] in
+            guard let self else { return }
+            let forwarded: MicDigitalZeroEvent
+            switch event {
+            case .detected(let neverHadSignal):
+                forwarded = .detected(neverHadSignal: neverHadSignal && !self.systemHadSignal)
+            case .cleared:
+                forwarded = .cleared
+            }
+            self.onMicDigitalZeroChange?(forwarded)
         }
     }
 

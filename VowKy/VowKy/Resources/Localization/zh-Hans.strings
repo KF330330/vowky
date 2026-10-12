@@ -336,6 +336,12 @@
 "recording.error.systemAudioPermissionDenied" = "无法录制系统声音：请在「系统设置 → 隐私与安全性 → 屏幕与系统录音」中允许 VowKy，然后重新开始录音";
 "recording.error.systemAudioTapFailed" = "系统声音采集初始化失败（错误码 %lld）。若系统曾询问录音权限且被拒绝，请到「系统设置 → 隐私与安全性 → 屏幕与系统录音」允许 VowKy 后重新开始；也可改用「麦克风」来源";
 "recording.systemAudio.silenceWarning" = "未检测到系统声音：可能未授权或当前没有音频在播放。若从未授权，请到「系统设置 → 隐私与安全性 → 屏幕与系统录音」允许 VowKy";
+"recording.micZero.autoRelaunching" = "麦克风没有数据，VowKy 正在自动修复，重启后将重新开始录音…";
+"recording.micZero.midSessionWarning" = "麦克风突然没有数据了（全为 0），之后的内容录不上";
+"recording.micZero.repairButton" = "修复并重新开始录音";
+"recording.micZero.manualRestartWarning" = "麦克风收到的全是静音数据（0）。请检查输入设备或硬件静音键；仍无效请退出并重新打开 VowKy";
+"recording.micZero.savingThenRelaunch" = "正在保存本次录音，完成后 VowKy 将自动重启并重新开始录音…";
+"recording.note.micAutoRepaired" = "VowKy 已自动修复麦克风并重新开始录音";
 
 /* Quit overlay */
 "recording.quitOverlay.title" = "VowKy 正在保存录音并完成转录...";
@@ -490,6 +496,8 @@
 "audioRecorder.error.startTimedOut" = "麦克风启动超时，系统音频服务无响应";
 "appState.error.audioWedgedRelaunching" = "音频系统无响应，VowKy 即将自动重启以恢复";
 "appState.error.audioWedgedManualRestart" = "音频系统无响应，请手动退出并重新打开 VowKy";
+"appState.error.micZeroRelaunching" = "麦克风数据异常（全为 0），VowKy 即将自动重启以恢复";
+"appState.error.micZeroManualRestart" = "麦克风数据异常（全为 0），请退出并重新打开 VowKy";
 
 /* AppDelegate alerts */
 "alert.recovery.title" = "检测到未完成的录音";

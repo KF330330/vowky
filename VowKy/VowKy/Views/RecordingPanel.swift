@@ -107,6 +107,9 @@ final class RecordingPanel {
                     // Coming from recognizing with no new result = recognition failed
                     if oldState == .recognizing {
                         self.showToastThenHide()
+                    } else if oldState == .recording && self.appState.isShowingMicZeroError {
+                        // 麦克风全零：停录后直接回空闲，「即将自动重启 / 请手动重启」提示必须留给用户看见
+                        self.showToastThenHide()
                     } else {
                         self.hide()
                     }

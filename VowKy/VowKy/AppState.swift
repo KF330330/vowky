@@ -18,7 +18,7 @@ final class AppState: ObservableObject {
     // MARK: - Published Properties
 
     @Published var state: State = .idle {
-        didSet { releaseVoiceInputWaitersIfIdle(); attemptSelfHealIfIdle() }
+        didSet { releaseVoiceInputWaitersIfIdle(); attemptSelfHealIfIdle(); attemptLaunchRecordingRestartIfIdle() }
     }
     @Published var errorMessage: String?
     @Published var lastResult: String?
@@ -56,6 +56,10 @@ final class AppState: ObservableObject {
 
     /// 已决定重启、但还在等空闲窗口（录音/识别中不能重启，否则用户说的话直接没了）。
     private(set) var pendingSelfHeal = false
+    /// 已排队重启的缓冲时长（随请求原因而定）。
+    private var pendingSelfHealDelay: TimeInterval = AudioSelfHealPolicy.relaunchDelay
+    /// 重启后要以同一来源自动重新开录的录音来源；nil = 不重开。
+    private(set) var pendingRecordingRestartSource: RecordingAudioSource?
     private var selfHealTask: Task<Void, Never>?
     /// 单测缝：默认真重启。
     var selfHealRelaunch: () -> Void = { AppRelauncher.relaunch() }
@@ -63,6 +67,17 @@ final class AppState: ObservableObject {
     var selfHealDefaults: UserDefaults = .standard
     /// 单测缝：默认真时钟。
     var selfHealNow: () -> Date = Date.init
+
+    /// 本次启动消费到的「自愈重启后以同一来源自动重新开录」来源；打开录音窗后清空。
+    private var launchRecordingRestartSource: RecordingAudioSource?
+    /// 启动钩子就绪标志：`state` 的 didSet 会先于 `checkForRecovery()` 触发，就绪前一律不开录音窗。
+    private var launchRestartArmed = false
+    /// 单测缝：默认打开录音窗并以给定来源自动开录。
+    var openRecordingWindowForRestart: @MainActor (AppState, RecordingAudioSource) -> Void = { appState, source in
+        RecordingTranscriptionWindowController.shared.showWindow(appState: appState) {
+            $0.startAfterSelfHeal(source: source)
+        }
+    }
 
     // MARK: - Init
 
@@ -178,6 +193,9 @@ final class AppState: ObservableObject {
     func setup(skipHotkey: Bool = false) {
         CrashLogger.log("[AppState] setup() start, skipHotkey: \(skipHotkey)")
 
+        // 自愈重启后的「自动重新开录」标记：开头同步消费（一次性），新手引导期间直接丢弃
+        consumeLaunchRecordingRestartMarker(onboardingComplete: !skipHotkey)
+
         // 0. Open history database
         HistoryStore.shared.open()
         CrashLogger.log("[AppState] HistoryStore opened")
@@ -194,11 +212,13 @@ final class AppState: ObservableObject {
                 await MainActor.run {
                     self.state = .idle
                     self.checkForRecovery()
+                    self.armLaunchRecordingRestart()
                 }
             }
         } else {
             state = .idle
             checkForRecovery()
+            armLaunchRecordingRestart()
         }
 
         // 2. Wire backup service to audio recorder
@@ -496,22 +516,40 @@ final class AppState: ObservableObject {
         CrashLogger.log("[Recognize] Stopped recording, \(samples.count) samples")
         print("[VowKy][AppState] Recording stopped, samples count: \(samples.count)")
 
-        // 静音检测：录音波形几乎为 0 时直接给出明确提示，避免把垃圾喂给识别引擎产生乱码
-        // （单次遍历+早退出：长录音不必为日志在主线程扫全量数组）
-        var maxAmp: Float = 0
-        for s in samples {
-            let a = abs(s)
-            if a > maxAmp {
-                maxAmp = a
-                if maxAmp >= 0.0001 { break }  // 已确认非静音，无需继续扫
+        // 静音检测：录音波形几乎为 0 时直接给出明确提示，避免把垃圾喂给识别引擎产生乱码。
+        // 判定优先用录音器的会话统计（O(1)），取不到时扫样本兜底（早退出：长录音不必在主线程扫全量数组）。
+        if !samples.isEmpty {
+            let verdict: DictationSignalVerdict
+            if let stats = (audioRecorder as? MicCaptureStatsProviding)?.lastSessionStats {
+                verdict = DictationSignalVerdict.classify(
+                    sampleCount: stats.sampleCount,
+                    preGainPeak: stats.preGainPeak,
+                    nonZeroCount: stats.nonZeroCount
+                )
+            } else {
+                verdict = DictationSignalVerdict.classify(samples: samples)
             }
-        }
-        if !samples.isEmpty && maxAmp < 0.0001 {
-            CrashLogger.log("[Recognize] Audio is silent (maxAmp=\(maxAmp)), aborting recognition")
-            backupService?.deleteBackup()
-            errorMessage = L("appState.error.noVoice")
-            state = .idle
-            return
+            switch verdict {
+            case .proceed:
+                break
+            case .silent:
+                CrashLogger.log("[Recognize] Audio is silent, aborting recognition")
+                backupService?.deleteBackup()
+                errorMessage = L("appState.error.noVoice")
+                state = .idle
+                return
+            case .digitalZero:
+                // 麦克风送来的是精确 0（10-09 实锤：长寿进程在声道翻转后新开的采集恒为 0），
+                // 进程内重开采集无效，只能重启 App 恢复。
+                CrashLogger.log("[Recognize] Mic delivered digital zeros (\(samples.count) samples), requesting self-heal")
+                backupService?.deleteBackup()
+                let outcome = requestAudioSelfHeal(reason: .dictationDigitalZero)
+                errorMessage = outcome == .throttled
+                    ? L("appState.error.micZeroManualRestart")
+                    : L("appState.error.micZeroRelaunching")
+                state = .idle
+                return
+            }
         }
 
         state = .recognizing
@@ -700,20 +738,82 @@ final class AppState: ObservableObject {
     /// 看门狗已经保证 UI 不会被拖死，这里负责把进程恢复到干净状态：节流内提示手动重启，否则排队自动重启。
     func handleAudioWedged(phase: String) {
         CrashLogger.log("[AppState] audio wedged phase=\(phase) pending=\(pendingSelfHeal)")
-        guard !pendingSelfHeal else { return }
-
-        switch AudioSelfHealPolicy.decide(
-            now: selfHealNow(),
-            lastRelaunchAt: AudioSelfHealStore.loadLastRelaunchAt(defaults: selfHealDefaults)
-        ) {
+        switch requestAudioSelfHeal(reason: .audioWedged(phase: phase)) {
+        case .scheduled:
+            errorMessage = L("appState.error.audioWedgedRelaunching")
         case .throttled:
             errorMessage = L("appState.error.audioWedgedManualRestart")
+        case .alreadyPending:
+            break
+        }
+    }
+
+    /// 所有自愈重启的统一入口（卡死 / 听写全零 / 录音全零共享同一份节流）。
+    /// 已排队 → 只并入重开录音的来源；否则按节流决定，`.scheduled` 时在空闲窗口重启。
+    /// 提示文案由调用方按返回值自行设置。
+    @discardableResult
+    func requestAudioSelfHeal(
+        reason: AudioSelfHealReason,
+        restartRecordingSource: RecordingAudioSource? = nil
+    ) -> AudioSelfHealRequestOutcome {
+        let outcome: AudioSelfHealRequestOutcome
+        if pendingSelfHeal {
+            if let restartRecordingSource {
+                pendingRecordingRestartSource = restartRecordingSource
+            }
+            outcome = .alreadyPending
+        } else {
+            switch AudioSelfHealPolicy.decide(
+                now: selfHealNow(),
+                lastRelaunchAt: AudioSelfHealStore.loadLastRelaunchAt(defaults: selfHealDefaults)
+            ) {
+            case .throttled:
+                outcome = .throttled
+            case .relaunch:
+                pendingSelfHeal = true
+                pendingSelfHealDelay = reason.relaunchDelay
+                pendingRecordingRestartSource = restartRecordingSource
+                outcome = .scheduled
+            }
+        }
+
+        let decision: String
+        switch outcome {
+        case .scheduled: decision = "scheduled"
+        case .alreadyPending: decision = "pending"
+        case .throttled: decision = "throttled"
+        }
+        let src = restartRecordingSource?.rawValue ?? "none"
+        CrashLogger.log("[AppState] self-heal request reason=\(reason.analyticsTag) decision=\(decision) src=\(src)")
+        if outcome == .throttled {
             CrashLogger.log("[AppState] self-heal throttled — user must restart manually")
-        case .relaunch:
-            pendingSelfHeal = true
-            errorMessage = L("appState.error.audioWedgedRelaunching")
+        }
+        AnalyticsService.shared.track("mic_self_heal", data: [
+            "reason": reason.analyticsTag,
+            "decision": decision,
+            "src": src,
+        ])
+
+        if outcome == .scheduled {
             attemptSelfHealIfIdle()
         }
+        return outcome
+    }
+
+    /// 现在请求自愈能否真的重启（已排队，或不在节流期内）。
+    var isAudioSelfHealAvailable: Bool {
+        if pendingSelfHeal { return true }
+        return AudioSelfHealPolicy.decide(
+            now: selfHealNow(),
+            lastRelaunchAt: AudioSelfHealStore.loadLastRelaunchAt(defaults: selfHealDefaults)
+        ) == .relaunch
+    }
+
+    /// 悬浮窗据此判断：停录后直接回到空闲时，是否要把「麦克风全零」提示留给用户看。
+    var isShowingMicZeroError: Bool {
+        guard let errorMessage else { return false }
+        return errorMessage == L("appState.error.micZeroRelaunching")
+            || errorMessage == L("appState.error.micZeroManualRestart")
     }
 
     /// 只在空闲窗口重启：录音/识别/录音转写/文件转录进行中一律推迟，
@@ -721,19 +821,57 @@ final class AppState: ObservableObject {
     private func attemptSelfHealIfIdle() {
         guard pendingSelfHeal, selfHealTask == nil, state == .idle,
               !isRecordingTranscriptionInProgress, !isFileTranscriptionInProgress else { return }
+        let delay = pendingSelfHealDelay
         selfHealTask = Task { @MainActor in
             // 缓冲一下，让「即将自动重启」的提示先被用户看见
-            try? await Task.sleep(nanoseconds: UInt64(AudioSelfHealPolicy.relaunchDelay * 1_000_000_000))
+            try? await Task.sleep(nanoseconds: UInt64(delay * 1_000_000_000))
             selfHealTask = nil
             // 缓冲期内又开始干活了就先不重启；回到空闲时上面几个入口会再触发
             guard state == .idle,
                   !isRecordingTranscriptionInProgress, !isFileTranscriptionInProgress else { return }
             // 时间戳必须在真正重启之前落盘，否则重启后读不到、节流失效 → 有崩溃环风险
             AudioSelfHealStore.saveLastRelaunchAt(selfHealNow(), defaults: selfHealDefaults)
+            if let source = pendingRecordingRestartSource {
+                // 新进程启动时消费这枚一次性标记，以同一来源自动重新开录（时间戳取真正重启时刻）
+                RecordingAutoRestartStore.save(source: source, at: selfHealNow(), defaults: selfHealDefaults)
+                pendingRecordingRestartSource = nil
+            }
             pendingSelfHeal = false
             CrashLogger.log("[AppState] self-heal relaunch")
             selfHealRelaunch()
         }
+    }
+
+    // MARK: - 自愈重启后自动重新开录
+
+    /// 启动时同步消费「自动重新开录」标记（一次性，无论新旧一律删除）；新手引导期间直接丢弃。
+    func consumeLaunchRecordingRestartMarker(onboardingComplete: Bool) {
+        guard let source = RecordingAutoRestartStore.consume(now: selfHealNow(), defaults: selfHealDefaults) else {
+            return
+        }
+        guard onboardingComplete else {
+            CrashLogger.log("[AppState] recording auto-restart marker dropped during onboarding")
+            return
+        }
+        launchRecordingRestartSource = source
+        CrashLogger.log("[AppState] recording auto-restart pending src=\(source.rawValue)")
+    }
+
+    /// 启动流程走完（`checkForRecovery()` 之后）才放行自动开录。
+    func armLaunchRecordingRestart() {
+        launchRestartArmed = true
+        attemptLaunchRecordingRestartIfIdle()
+    }
+
+    /// 只在空闲窗口打开录音窗：崩溃恢复识别/录音/文件转录/又排上了自愈重启时一律推迟，回到 .idle 时由 didSet 再来一次。
+    func attemptLaunchRecordingRestartIfIdle() {
+        guard launchRestartArmed, let source = launchRecordingRestartSource, state == .idle,
+              !isRecordingTranscriptionInProgress, !isFileTranscriptionInProgress,
+              !pendingSelfHeal else { return }
+        launchRecordingRestartSource = nil
+        CrashLogger.log("[AppState] auto-restarting recording after self-heal src=\(source.rawValue)")
+        AnalyticsService.shared.track("rec_auto_restart", data: ["src": source.rawValue])
+        openRecordingWindowForRestart(self, source)
     }
 
     private func releaseVoiceInputWaitersIfIdle() {

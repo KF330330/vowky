@@ -142,4 +142,103 @@ final class CompositeAudioRecorderTests: XCTestCase {
         XCTAssertNil(mic.onSystemAudioSilenceChange)
         XCTAssertTrue(reported.isEmpty)
     }
+
+    // MARK: - 麦克风数字全零上报转发
+
+    /// 收集转发出来的全零事件(本类 processingQueue 上回调)。
+    private func collectMicZeroEvents(expected count: Int) -> (XCTestExpectation, ZeroEventBox) {
+        let box = ZeroEventBox()
+        let forwarded = expectation(description: "mic digital zero forwarded")
+        forwarded.expectedFulfillmentCount = count
+        forwarded.assertForOverFulfill = true
+        composite.onMicDigitalZeroChange = { event in
+            box.append(event)
+            forwarded.fulfill()
+        }
+        return (forwarded, box)
+    }
+
+    func test11_micDigitalZeroFromMicRecorder_isForwarded() {
+        let (forwarded, box) = collectMicZeroEvents(expected: 2)
+
+        mic.onMicDigitalZeroChange?(.detected(neverHadSignal: true))
+        mic.onMicDigitalZeroChange?(.cleared)
+
+        wait(for: [forwarded], timeout: 1.0)
+        XCTAssertEqual(box.events, [.detected(neverHadSignal: true), .cleared])
+    }
+
+    func test12_micDigitalZeroFromSystemRecorder_isNotForwarded() {
+        // 只订阅麦克风一路;系统声音一路的全零由它自己的静音告警描述
+        XCTAssertNotNil(mic.onMicDigitalZeroChange)
+        XCTAssertNil(system.onMicDigitalZeroChange)
+
+        var reported: [MicDigitalZeroEvent] = []
+        composite.onMicDigitalZeroChange = { reported.append($0) }
+        system.onMicDigitalZeroChange?(.detected(neverHadSignal: true))
+        _ = composite.stopRecording()  // 处理队列屏障
+        XCTAssertTrue(reported.isEmpty)
+    }
+
+    func test13_systemHadSignalBeforeMicZero_forwardsHadSignal() throws {
+        system.samplesToEmitOnStart = [[0, 0, 0.2, 0]]
+        mic.samplesToEmitOnStart = [[0, 0, 0, 0]]
+        let (forwarded, box) = collectMicZeroEvents(expected: 1)
+
+        try composite.startRecording()
+        mic.onMicDigitalZeroChange?(.detected(neverHadSignal: true))
+
+        wait(for: [forwarded], timeout: 1.0)
+        XCTAssertEqual(box.events, [.detected(neverHadSignal: false)],
+                       "系统声音一路已录到内容:不是「整场无信号」,绝不能被当成空录音丢弃")
+    }
+
+    func test14_bothStreamsAllZero_forwardsNeverHadSignal() throws {
+        system.samplesToEmitOnStart = [[0, 0, 0, 0]]
+        mic.samplesToEmitOnStart = [[0, 0, 0, 0]]
+        let (forwarded, box) = collectMicZeroEvents(expected: 1)
+
+        try composite.startRecording()
+        mic.onMicDigitalZeroChange?(.detected(neverHadSignal: true))
+
+        wait(for: [forwarded], timeout: 1.0)
+        XCTAssertEqual(box.events, [.detected(neverHadSignal: true)])
+    }
+
+    func test15_micHadSignal_staysHadSignal() throws {
+        system.samplesToEmitOnStart = [[0, 0]]
+        let (forwarded, box) = collectMicZeroEvents(expected: 1)
+
+        try composite.startRecording()
+        mic.onMicDigitalZeroChange?(.detected(neverHadSignal: false))
+
+        wait(for: [forwarded], timeout: 1.0)
+        XCTAssertEqual(box.events, [.detected(neverHadSignal: false)])
+    }
+
+    func test16_systemSignalFlag_resetsOnNewSession() throws {
+        system.samplesToEmitOnStart = [[0.3, 0.3]]
+        try composite.startRecording()
+        _ = composite.stopRecording()
+
+        system.samplesToEmitOnStart = [[0, 0]]
+        let (forwarded, box) = collectMicZeroEvents(expected: 1)
+        try composite.startRecording()
+        mic.onMicDigitalZeroChange?(.detected(neverHadSignal: true))
+
+        wait(for: [forwarded], timeout: 1.0)
+        XCTAssertEqual(box.events, [.detected(neverHadSignal: true)], "上一场系统声音的信号不得带进新一场")
+    }
+}
+
+/// 跨线程收集全零事件。
+private final class ZeroEventBox {
+    private let lock = NSLock()
+    private var _events: [MicDigitalZeroEvent] = []
+
+    var events: [MicDigitalZeroEvent] { lock.lock(); defer { lock.unlock() }; return _events }
+
+    func append(_ event: MicDigitalZeroEvent) {
+        lock.lock(); _events.append(event); lock.unlock()
+    }
 }

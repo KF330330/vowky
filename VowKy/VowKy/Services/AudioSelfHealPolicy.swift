@@ -39,3 +39,73 @@ enum AudioSelfHealStore {
         defaults.set(date.timeIntervalSince1970, forKey: Keys.lastRelaunchAt)
     }
 }
+
+/// 自愈请求的来由（共享同一份 600 s 节流）。
+enum AudioSelfHealReason: Equatable {
+    /// 采集后端卡死（看门狗上报）；phase ∈ {"start","stop"}
+    case audioWedged(phase: String)
+    /// 听写整段是数字全零
+    case dictationDigitalZero
+    /// 录音转写中麦克风全零；atStart = 开头即全零（整场无信号），false = 中途变全零
+    case recordingDigitalZero(atStart: Bool)
+
+    /// 匿名埋点用的短标签
+    var analyticsTag: String {
+        switch self {
+        case .audioWedged: return "wedge"
+        case .dictationDigitalZero: return "dict_zero"
+        case .recordingDigitalZero(let atStart): return atStart ? "rec_zero_start" : "rec_zero_mid"
+        }
+    }
+
+    /// 决定重启到真正调用之间的缓冲。听写停录后提示只在悬浮窗里短暂出现，多留 1 s 让它看得见。
+    var relaunchDelay: TimeInterval {
+        switch self {
+        case .dictationDigitalZero: return 2.5
+        case .audioWedged, .recordingDigitalZero: return AudioSelfHealPolicy.relaunchDelay
+        }
+    }
+}
+
+enum AudioSelfHealRequestOutcome: Equatable {
+    /// 已排队，回到空闲后重启
+    case scheduled
+    /// 之前已排队，本次只并入（如重开录音的来源）
+    case alreadyPending
+    /// 距上次自愈不足节流间隔，不重启（调用方提示手动重启）
+    case throttled
+}
+
+/// 听写停录后的信号判定（纯逻辑）：区分「麦克风数字全零」与「真实安静」。
+///
+/// 真实安静的房间总有微小底噪（非零），沿用原来的 noVoice 提示；
+/// 只有足够长（≥ 2 s）且一个非零样本都没有才判数字全零——短按、蓝牙耳机预热这类短暂全零仍算安静。
+enum DictationSignalVerdict: Equatable {
+    case proceed
+    case silent
+    case digitalZero
+
+    /// 与原静音检测同一阈值：峰值低于它即视为没有声音
+    static let silenceAmplitude: Float = 0.0001
+    /// 2 s @ 16 kHz
+    static let minDigitalZeroSamples = 32_000
+
+    static func classify(sampleCount: Int, preGainPeak: Float, nonZeroCount: Int) -> Self {
+        if preGainPeak >= silenceAmplitude { return .proceed }
+        if nonZeroCount == 0, sampleCount >= minDigitalZeroSamples { return .digitalZero }
+        return .silent
+    }
+
+    /// 取不到会话统计（mock / 测试音频）时的兜底：峰值一旦 ≥ 阈值即提前退出，不扫全量。
+    static func classify(samples: [Float]) -> Self {
+        var peak: Float = 0
+        var nonZero = 0
+        for sample in samples {
+            let magnitude = abs(sample)
+            if magnitude >= silenceAmplitude { return .proceed }
+            if magnitude != 0 { nonZero += 1 }
+            if magnitude > peak { peak = magnitude }
+        }
+        return classify(sampleCount: samples.count, preGainPeak: peak, nonZeroCount: nonZero)
+    }
+}

@@ -16,13 +16,17 @@ final class RecordingTranscriptionWindowController {
     /// 供 AppDelegate.applicationShouldTerminate 检查/驱动当前的录音流程。
     var activeViewModel: RecordingTranscriptionViewModel? { viewModel }
 
-    func showWindow(appState: AppState) {
+    /// - Parameter startAction: 窗口就绪后如何开录；nil = 普通 `start()`（自愈重启后改走 `startAfterSelfHeal`）。
+    func showWindow(appState: AppState, startAction: ((RecordingTranscriptionViewModel) -> Void)? = nil) {
         NSApp.setActivationPolicy(.regular)
+        let startAction = startAction ?? { $0.start() }
 
         if let window {
             window.makeKeyAndOrderFront(nil)
             NSApp.activate(ignoringOtherApps: true)
-            viewModel?.start()
+            if let viewModel {
+                startAction(viewModel)
+            }
             return
         }
 
@@ -79,7 +83,7 @@ final class RecordingTranscriptionWindowController {
 
         self.viewModel = viewModel
         self.window = window
-        viewModel.start()
+        startAction(viewModel)
     }
 }
 
@@ -630,6 +634,53 @@ struct RecordingTranscriptionView: View {
                     .transition(.opacity)
             }
 
+            // 麦克风数字全零告警：中途变全零（或混合模式下系统一路已有内容）只提醒、不打断，
+            // 可修复时带「修复并重新开始录音」按钮（先保存本次录音，成功后才重启）。
+            if let warning = viewModel.micZeroWarning {
+                HStack(spacing: 8) {
+                    Label(
+                        loc.string(warning == .repairable
+                            ? "recording.micZero.midSessionWarning"
+                            : "recording.micZero.manualRestartWarning"),
+                        systemImage: "mic.slash"
+                    )
+                    .font(.system(size: 11, weight: .medium))
+                    .foregroundColor(TranscriptionTheme.warning)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+
+                    if warning == .repairable {
+                        Button {
+                            viewModel.repairMicAndRestartRecording()
+                        } label: {
+                            Text(loc.string("recording.micZero.repairButton"))
+                        }
+                        .buttonStyle(TranscriptionSecondaryButtonStyle())
+                    }
+                }
+                .padding(.horizontal, 10)
+                .padding(.vertical, 6)
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .background(
+                    RoundedRectangle(cornerRadius: 8)
+                        .fill(TranscriptionTheme.warning.opacity(0.14))
+                )
+                .transition(.opacity)
+            }
+
+            if let note = viewModel.selfHealNote {
+                Label(note, systemImage: "checkmark.circle")
+                    .font(.system(size: 11, weight: .medium))
+                    .foregroundColor(TranscriptionTheme.accentDark)
+                    .padding(.horizontal, 10)
+                    .padding(.vertical, 6)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .background(
+                        RoundedRectangle(cornerRadius: 8)
+                            .fill(TranscriptionTheme.accentBright.opacity(0.32))
+                    )
+                    .transition(.opacity)
+            }
+
             ZStack(alignment: .topLeading) {
                 RoundedRectangle(cornerRadius: 10)
                     .fill(TranscriptionTheme.secondaryBackground.opacity(0.72))
@@ -672,6 +723,7 @@ struct RecordingTranscriptionView: View {
         .padding(12)
         .frame(maxHeight: .infinity)
         .animation(reduceMotion ? nil : .easeInOut(duration: 0.2), value: viewModel.systemAudioSilenceWarning)
+        .animation(reduceMotion ? nil : .easeInOut(duration: 0.2), value: viewModel.micZeroWarning)
         .transcriptionCardStyle()
     }
 
