@@ -95,7 +95,14 @@ final class AnalyticsService {
 
     // MARK: - Private
 
+    /// 单测宿主（XCTest）里一律不发：否则测试会把事件真打到线上统计后台，带的还是本机真实 device_id
+    private static let isRunningUnitTests = NSClassFromString("XCTestCase") != nil
+
     private func send(_ body: [String: Any], completion: ((Bool) -> Void)? = nil) {
+        guard !Self.isRunningUnitTests else {
+            completion?(false)
+            return
+        }
         var enrichedBody = body
         enrichedBody["app_version"] = enrichedBody["app_version"] ?? appVersion
         enrichedBody["os_version"] = enrichedBody["os_version"] ?? osVersion
