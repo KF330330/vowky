@@ -1,0 +1,207 @@
+import AppKit
+import Foundation
+import ImageIO
+import UniformTypeIdentifiers
+
+/// 录音中插入的一张图片（已复制进 <base>.assets/）。不存绝对 URL，目录由当前 textURL 派生。
+struct RecordingImageAnchor: Equatable, Identifiable {
+    let id: UUID
+    /// 放置用锚点：WAV 时间轴秒（含暂停接缝静音）
+    let anchorSeconds: TimeInterval
+    /// 显示用时刻：窗口时钟秒（不含接缝），alt 文本与缩略图条的 mm:ss 用它
+    let displaySeconds: TimeInterval
+    /// 复制后的文件名，如 "img-01.png"
+    let fileName: String
+    /// 用户原始文件名（仅作 alt 文本）
+    let originalName: String
+    /// 会话内序号 1..N（决定 img-NN 与同锚点顺序；移除后不回收）
+    let sequence: Int
+}
+
+/// 终稿的一个带时间文本块：三条终稿路径统一成这个形状后再与图片合并
+struct TranscriptTimedBlock: Equatable {
+    /// WAV 时间轴秒
+    let start: TimeInterval
+    /// 不含说话人标签
+    let text: String
+    /// 分离路径 = LL("diarization.speakerLabel", n)；其余 nil
+    let speakerLabel: String?
+    /// 与前一块之间：true → "\n\n"（并输出标签），false → "\n"；首块按 true 处理
+    let startsParagraph: Bool
+}
+
+enum RecordingTranscriptComposer {
+    /// 纯函数。images 为空 ⇒ 输出逐字节等于现有 finalText（plain）/ labeledText（分离）。
+    /// 放置规则（因果优先）：图片插在「最后一个 start < 锚点的块」之后；同锚点按 sequence 升序；
+    /// 每张图独占一段（前后空行）；图后的文本块另起段落并重新带上说话人标签。
+    static func compose(blocks: [TranscriptTimedBlock], images: [RecordingImageAnchor], textURL: URL) -> String {
+        let blockStarts = blocks.map(\.start)
+        var imagesByIndex: [Int: [RecordingImageAnchor]] = [:]
+        for image in images {
+            let index = insertionIndex(for: image.anchorSeconds, blockStarts: blockStarts)
+            imagesByIndex[index, default: []].append(image)
+        }
+
+        var output = ""
+        var isFirstItem = true
+        var previousItemWasImage = false
+
+        for index in 0...blocks.count {
+            let imagesHere = (imagesByIndex[index] ?? []).sorted { $0.sequence < $1.sequence }
+            for image in imagesHere {
+                if !isFirstItem {
+                    output += "\n\n"
+                }
+                output += imageMarkdown(image, textURL: textURL)
+                isFirstItem = false
+                previousItemWasImage = true
+            }
+
+            guard index < blocks.count else { break }
+            let block = blocks[index]
+            let isFirstBlock = index == 0
+            let emitLabel = isFirstBlock || block.startsParagraph || previousItemWasImage
+            if !isFirstItem {
+                if previousItemWasImage {
+                    output += "\n\n"
+                } else {
+                    output += block.startsParagraph ? "\n\n" : "\n"
+                }
+            }
+            output += (emitLabel ? (block.speakerLabel ?? "") : "") + block.text
+            isFirstItem = false
+            previousItemWasImage = false
+        }
+        return output
+    }
+
+    /// = blockStarts.filter { $0 < anchor }.count，范围 0...count；图片插在 index 之前。
+    static func insertionIndex(for anchor: TimeInterval, blockStarts: [TimeInterval]) -> Int {
+        blockStarts.filter { $0 < anchor }.count
+    }
+
+    /// "![mm:ss 原名](<base>.assets/img-01.png)"；mm:ss 取 displaySeconds 向下取整；
+    /// alt 去掉 [ ] ( ) 与换行；路径对 % # ? ( ) 空格 百分号编码（% 最先）。
+    static func imageMarkdown(_ image: RecordingImageAnchor, textURL: URL) -> String {
+        let totalSeconds = max(0, Int(image.displaySeconds.rounded(.down)))
+        let timeText = String(format: "%02d:%02d", totalSeconds / 60, totalSeconds % 60)
+        let name = sanitizedAltText(image.originalName)
+        let alt = name.isEmpty ? timeText : "\(timeText) \(name)"
+
+        let directoryName = RecordingImageAssetStore.assetsDirectoryURL(for: textURL).lastPathComponent
+        let path = percentEncodedLinkPath("\(directoryName)/\(image.fileName)")
+        return "![\(alt)](\(path))"
+    }
+
+    private static func sanitizedAltText(_ raw: String) -> String {
+        let removed = CharacterSet(charactersIn: "[]()").union(.newlines)
+        return String(String.UnicodeScalarView(raw.unicodeScalars.filter { !removed.contains($0) }))
+    }
+
+    /// 只编码 % # ? ( ) 空格（% 最先，避免二次编码）；中文等保留原样（Typora 同款写法）。
+    private static func percentEncodedLinkPath(_ path: String) -> String {
+        var encoded = path.replacingOccurrences(of: "%", with: "%25")
+        for (character, replacement) in [
+            ("#", "%23"),
+            ("?", "%3F"),
+            ("(", "%28"),
+            (")", "%29"),
+            (" ", "%20"),
+        ] {
+            encoded = encoded.replacingOccurrences(of: character, with: replacement)
+        }
+        return encoded
+    }
+}
+
+struct RecordingImageAssetStore {
+    static let allowedContentTypes: [UTType] = [.png, .jpeg, .gif, .webP]
+
+    /// xxx.md → 同目录 xxx.assets/
+    static func assetsDirectoryURL(for textURL: URL) -> URL {
+        let baseName = textURL.deletingPathExtension().lastPathComponent
+        return textURL.deletingLastPathComponent()
+            .appendingPathComponent("\(baseName).assets", isDirectory: true)
+    }
+
+    let fileManager: FileManager
+
+    init(fileManager: FileManager = .default) {
+        self.fileManager = fileManager
+    }
+
+    /// 逐张 copyItem 到 directory/img-NN.<ext>（ext = 原扩展名小写，空则 "img"；NN = %02d，超 99 自然增长）。
+    /// startingSequence = 第一张成功复制的图片的序号；失败的不占序号。
+    /// 目录不存在则创建（本次全部失败且目录为本次新建 → 删掉空目录）。单张失败计入 failedCount 不抛错、不中断后续。
+    func copy(
+        _ urls: [URL],
+        into directory: URL,
+        startingSequence: Int,
+        anchorSeconds: TimeInterval,
+        displaySeconds: TimeInterval
+    ) -> (anchors: [RecordingImageAnchor], failedCount: Int) {
+        guard !urls.isEmpty else { return ([], 0) }
+
+        let directoryExisted = fileManager.fileExists(atPath: directory.path)
+        do {
+            try fileManager.createDirectory(at: directory, withIntermediateDirectories: true)
+        } catch {
+            NSLog("[VowKy][RecordingImages] 创建图片目录失败: \(error.localizedDescription)")
+            return ([], urls.count)
+        }
+
+        var anchors: [RecordingImageAnchor] = []
+        var failedCount = 0
+        var sequence = startingSequence
+        for url in urls {
+            let pathExtension = url.pathExtension.lowercased()
+            let fileName = String(format: "img-%02d", sequence) + "." + (pathExtension.isEmpty ? "img" : pathExtension)
+            do {
+                try fileManager.copyItem(at: url, to: directory.appendingPathComponent(fileName))
+                anchors.append(RecordingImageAnchor(
+                    id: UUID(),
+                    anchorSeconds: anchorSeconds,
+                    displaySeconds: displaySeconds,
+                    fileName: fileName,
+                    originalName: url.lastPathComponent,
+                    sequence: sequence
+                ))
+                sequence += 1
+            } catch {
+                NSLog("[VowKy][RecordingImages] 图片复制失败，已跳过: \(error.localizedDescription)")
+                failedCount += 1
+            }
+        }
+
+        if anchors.isEmpty, !directoryExisted,
+           let contents = try? fileManager.contentsOfDirectory(atPath: directory.path),
+           contents.isEmpty {
+            try? fileManager.removeItem(at: directory)
+        }
+        return (anchors, failedCount)
+    }
+
+    /// 删 directory/anchor.fileName；目录随之为空则删目录。
+    func remove(_ anchor: RecordingImageAnchor, in directory: URL) {
+        try? fileManager.removeItem(at: directory.appendingPathComponent(anchor.fileName))
+        if let contents = try? fileManager.contentsOfDirectory(atPath: directory.path), contents.isEmpty {
+            try? fileManager.removeItem(at: directory)
+        }
+    }
+}
+
+enum RecordingImageThumbnailer {
+    /// ImageIO CGImageSourceCreateThumbnailAtIndex（kCGImageSourceThumbnailMaxPixelSize = maxPixel，
+    /// kCGImageSourceCreateThumbnailFromImageAlways = true），失败回 nil
+    static func makeThumbnail(url: URL, maxPixel: Int) -> NSImage? {
+        guard let source = CGImageSourceCreateWithURL(url as CFURL, nil) else { return nil }
+        let options: [CFString: Any] = [
+            kCGImageSourceThumbnailMaxPixelSize: maxPixel,
+            kCGImageSourceCreateThumbnailFromImageAlways: true,
+        ]
+        guard let cgImage = CGImageSourceCreateThumbnailAtIndex(source, 0, options as CFDictionary) else {
+            return nil
+        }
+        return NSImage(cgImage: cgImage, size: NSSize(width: cgImage.width, height: cgImage.height))
+    }
+}

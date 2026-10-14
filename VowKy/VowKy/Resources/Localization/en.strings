@@ -621,3 +621,11 @@
 "recording.fileName.help" = "Editable while recording; the .md and .wav are saved under this name when finished";
 "recording.note.renameFailed" = "Rename failed; saved under the default name";
 "recording.saveAs.label" = "Save as";
+
+/* ===== Recording inline images (2026-10-14) ===== */
+"recording.button.insertImages" = "Insert Images";
+"recording.images.pickerTitle" = "Choose images to insert";
+"recording.images.count" = "%lld images";
+"recording.images.remove" = "Remove this image";
+"recording.images.help" = "Images go into the transcript right after the passage being spoken when you click, saved in a matching .assets folder";
+"recording.note.imageCopyFailed" = "%lld image(s) could not be copied and were skipped";

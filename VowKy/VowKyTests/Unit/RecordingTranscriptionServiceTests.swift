@@ -135,6 +135,78 @@ final class RecordingTranscriptionServiceTests: XCTestCase {
         XCTAssertThrowsError(try store.renameOutput(prepared, toBaseName: "会议"))
     }
 
+    // MARK: - 录音插图目录（<基名>.assets/）随改名联动
+
+    func testRenameOutputMovesAssetsDirectory() throws {
+        let directory = FileManager.default.temporaryDirectory
+            .appendingPathComponent("vowky_recording_rename_\(UUID().uuidString)", isDirectory: true)
+        defer { try? FileManager.default.removeItem(at: directory) }
+
+        let store = RecordingTranscriptionOutputStore(outputDirectory: directory)
+        let prepared = try store.prepareOutput(startedAt: Date(timeIntervalSince1970: 1_800_000_000))
+        FileManager.default.createFile(atPath: prepared.audioURL.path, contents: Data([1, 2]))
+        try FileManager.default.createDirectory(at: prepared.assetsDirectoryURL, withIntermediateDirectories: true)
+        try Data([9]).write(to: prepared.assetsDirectoryURL.appendingPathComponent("img-01.png"))
+
+        let renamed = try store.renameOutput(prepared, toBaseName: "会议")
+
+        XCTAssertEqual(renamed.assetsDirectoryURL.lastPathComponent, "会议.assets")
+        XCTAssertEqual(
+            try Data(contentsOf: renamed.assetsDirectoryURL.appendingPathComponent("img-01.png")),
+            Data([9])
+        )
+        XCTAssertFalse(FileManager.default.fileExists(atPath: prepared.assetsDirectoryURL.path))
+        XCTAssertEqual(
+            Set(try FileManager.default.contentsOfDirectory(atPath: directory.path)),
+            ["会议.wav", "会议.assets"]
+        )
+    }
+
+    /// 他人录音的 .assets 目录也算冲突：否则新录音的图片会混进旧录音的目录。
+    func testRenameOutputAvoidsCollisionWithAssetsDirectoryOfOtherRecording() throws {
+        let directory = FileManager.default.temporaryDirectory
+            .appendingPathComponent("vowky_recording_sidecar_\(UUID().uuidString)", isDirectory: true)
+        defer { try? FileManager.default.removeItem(at: directory) }
+
+        let store = RecordingTranscriptionOutputStore(outputDirectory: directory)
+        let prepared = try store.prepareOutput(startedAt: Date(timeIntervalSince1970: 1_800_000_000))
+        FileManager.default.createFile(atPath: prepared.audioURL.path, contents: Data())
+
+        let existing = RecordingImageAssetStore.assetsDirectoryURL(for: directory.appendingPathComponent("会议.md"))
+        try FileManager.default.createDirectory(at: existing, withIntermediateDirectories: true)
+        try "old".write(to: existing.appendingPathComponent("img-01.png"), atomically: true, encoding: .utf8)
+
+        let renamed = try store.renameOutput(prepared, toBaseName: "会议")
+
+        XCTAssertEqual(renamed.audioURL.lastPathComponent, "会议-2.wav")
+        XCTAssertEqual(renamed.textURL.lastPathComponent, "会议-2.md")
+        XCTAssertEqual(try String(contentsOf: existing.appendingPathComponent("img-01.png")), "old")
+    }
+
+    func testRenameOutputRollsBackAssetsDirectoryWhenAudioMoveFails() throws {
+        let directory = FileManager.default.temporaryDirectory
+            .appendingPathComponent("vowky_recording_rename_\(UUID().uuidString)", isDirectory: true)
+        defer { try? FileManager.default.removeItem(at: directory) }
+
+        let store = RecordingTranscriptionOutputStore(
+            outputDirectory: directory,
+            fileManager: WavMoveFailingFileManager()
+        )
+        let prepared = try store.prepareOutput(startedAt: Date(timeIntervalSince1970: 1_800_000_000))
+        FileManager.default.createFile(atPath: prepared.audioURL.path, contents: Data([1]))
+        try FileManager.default.createDirectory(at: prepared.assetsDirectoryURL, withIntermediateDirectories: true)
+        try Data([9]).write(to: prepared.assetsDirectoryURL.appendingPathComponent("img-01.png"))
+
+        XCTAssertThrowsError(try store.renameOutput(prepared, toBaseName: "会议"))
+
+        XCTAssertTrue(FileManager.default.fileExists(atPath: prepared.audioURL.path))
+        XCTAssertTrue(FileManager.default.fileExists(
+            atPath: prepared.assetsDirectoryURL.appendingPathComponent("img-01.png").path
+        ), "wav 搬失败时图片目录必须搬回原位")
+        let contents = try FileManager.default.contentsOfDirectory(atPath: directory.path)
+        XCTAssertFalse(contents.contains { $0.hasPrefix("会议") }, "不该留下半个新名字：\(contents)")
+    }
+
     func testEngineReturnsSenseVoiceFinalTextAndWritesWAV() async throws {
         let audioURL = FileManager.default.temporaryDirectory
             .appendingPathComponent("vowky_engine_\(UUID().uuidString).wav")
@@ -474,5 +546,15 @@ final class RecordingTranscriptionServiceTests: XCTestCase {
             try await Task.sleep(nanoseconds: 20_000_000)
         }
         XCTFail("Timed out waiting for \(description)")
+    }
+}
+
+/// 只让 `.wav` 的 moveItem 失败（目录照常搬），用来验证 assets 目录回滚。
+private final class WavMoveFailingFileManager: FileManager {
+    override func moveItem(at srcURL: URL, to dstURL: URL) throws {
+        if srcURL.pathExtension == "wav" {
+            throw CocoaError(.fileWriteNoPermission)
+        }
+        try super.moveItem(at: srcURL, to: dstURL)
     }
 }

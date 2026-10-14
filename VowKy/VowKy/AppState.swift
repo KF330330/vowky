@@ -270,6 +270,23 @@ final class AppState: ObservableObject {
             }
         }
 
+        // 录音窗插入图片：userInfo["paths"] 为 \n 分隔的绝对路径，按当前时刻插入（不弹选择器）。
+        center.addObserver(
+            forName: Notification.Name("com.vowky.debug.recording.insertImages"),
+            object: nil, queue: .main
+        ) { [weak self] note in
+            MainActor.assumeIsolated {
+                guard let self else { return }
+                RecordingTranscriptionWindowController.shared.showWindow(appState: self)
+                guard let paths = note.userInfo?["paths"] as? String else { return }
+                let urls = paths.split(separator: "\n")
+                    .map { String($0).trimmingCharacters(in: .whitespaces) }
+                    .filter { !$0.isEmpty }
+                    .map { URL(fileURLWithPath: $0) }
+                RecordingTranscriptionWindowController.shared.activeViewModel?.insertImages(urls: urls)
+            }
+        }
+
         // 文件/链接转写窗：show 打开窗口；addURL 用 userInfo["url"] 入队一条链接任务（脚本化验证链接转写 UI）。
         center.addObserver(
             forName: Notification.Name("com.vowky.debug.fileTranscription.show"),

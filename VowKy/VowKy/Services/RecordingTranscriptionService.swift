@@ -17,17 +17,25 @@ struct RecordingTranscriptionOutput: Equatable {
     let startedAt: Date
     let duration: TimeInterval
     let characterCount: Int
+
+    /// 本次录音插入图片的目录（<基名>.assets/），由 textURL 派生
+    var assetsDirectoryURL: URL { RecordingImageAssetStore.assetsDirectoryURL(for: textURL) }
 }
 
 struct PreparedRecordingTranscriptionOutput: Equatable {
     let textURL: URL
     let audioURL: URL
     let startedAt: Date
+
+    /// 本次录音插入图片的目录（<基名>.assets/），由 textURL 派生；prepareOutput 不建，第一次插图才建
+    var assetsDirectoryURL: URL { RecordingImageAssetStore.assetsDirectoryURL(for: textURL) }
 }
 
 struct RecordingTranscriptionResult: Equatable {
     let previewText: String
     let finalText: String
+    /// 终稿分块（带 WAV 相对起点），finalText == finalSegments.map(\.text).joined("\n")
+    let finalSegments: [TranscriptTimedBlock]
 }
 
 struct RecordingFinalizationProgress: Equatable {
@@ -77,7 +85,8 @@ struct RecordingTranscriptionOutputStore {
 
     /// 把已 prepare 的输出改到目标基名（自动 -2/-3 去重）。
     /// desired 与当前基名相同（不区分大小写）→ 原样返回；`.wav` 不存在 → 抛错（调用方兜底沿用原名）。
-    /// 只搬 `.wav`（此时句柄已关、侧车已删），`.md` 尚未写，按新基名派生即可。
+    /// 搬 `.assets` 目录（若存在）与 `.wav`（此时句柄已关、侧车已删），`.md` 尚未写，按新基名派生即可。
+    /// `.wav` 搬失败 → 目录搬回原位再抛错（调用方沿用原名，图片原地可用）。
     @MainActor
     func renameOutput(
         _ prepared: PreparedRecordingTranscriptionOutput,
@@ -94,7 +103,24 @@ struct RecordingTranscriptionOutputStore {
         let base = uniqueCandidate(baseName: desired)
         let newAudio = outputDirectory.appendingPathComponent("\(base).wav")
         let newText = outputDirectory.appendingPathComponent("\(base).md")
-        try fileManager.moveItem(at: prepared.audioURL, to: newAudio)
+
+        let oldAssets = prepared.assetsDirectoryURL
+        let newAssets = RecordingImageAssetStore.assetsDirectoryURL(for: newText)
+        let assetsMoved: Bool
+        if fileManager.fileExists(atPath: oldAssets.path) {
+            try fileManager.moveItem(at: oldAssets, to: newAssets)
+            assetsMoved = true
+        } else {
+            assetsMoved = false
+        }
+        do {
+            try fileManager.moveItem(at: prepared.audioURL, to: newAudio)
+        } catch {
+            if assetsMoved {
+                try? fileManager.moveItem(at: newAssets, to: oldAssets)
+            }
+            throw error
+        }
 
         return PreparedRecordingTranscriptionOutput(
             textURL: newText,
@@ -181,7 +207,8 @@ struct RecordingTranscriptionOutputStore {
             outputDirectory.appendingPathComponent("\(baseName).txt"),
             outputDirectory.appendingPathComponent("\(baseName).wav"),
             SubtitleDisplayRecorder.outputURL(for: textURL),
-            BilingualTranscriptComposer.outputURL(for: textURL)
+            BilingualTranscriptComposer.outputURL(for: textURL),
+            RecordingImageAssetStore.assetsDirectoryURL(for: textURL)
         ]
         return candidates.contains { fileManager.fileExists(atPath: $0.path) }
     }
@@ -504,7 +531,7 @@ struct RecordingTranscriptionEngine {
 
         let finalSegments = try await finalTask.value
         let finalText = finalSegments
-            .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
+            .map { $0.text.trimmingCharacters(in: .whitespacesAndNewlines) }
             .filter { !$0.isEmpty }
             .joined(separator: "\n")
         guard !finalText.isEmpty else {
@@ -513,7 +540,8 @@ struct RecordingTranscriptionEngine {
 
         return RecordingTranscriptionResult(
             previewText: previewText,
-            finalText: finalText
+            finalText: finalText,
+            finalSegments: finalSegments
         )
     }
 
@@ -551,15 +579,20 @@ struct RecordingTranscriptionEngine {
         counter: FinalizationCounter,
         onProgress: @escaping @MainActor (RecordingFinalizationProgress) -> Void,
         onSegmentFinalized: @escaping (Int, String) async -> Void
-    ) async throws -> [String] {
-        var finalSegments: [String] = []
+    ) async throws -> [TranscriptTimedBlock] {
+        var finalSegments: [TranscriptTimedBlock] = []
         var segmentIndex = 0
         for await chunk in stream {
             try Task.checkCancellation()
             let text = await gate.recognize(samples: chunk.samples, sampleRate: sampleRate)?
                 .trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
             if !text.isEmpty {
-                finalSegments.append(text)
+                finalSegments.append(.init(
+                    start: chunk.startTime,
+                    text: text,
+                    speakerLabel: nil,
+                    startsParagraph: false
+                ))
             }
             await onSegmentFinalized(segmentIndex, text)
             segmentIndex += 1

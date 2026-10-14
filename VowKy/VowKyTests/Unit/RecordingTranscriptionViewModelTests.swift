@@ -1,3 +1,4 @@
+import AppKit
 import XCTest
 @testable import VowKy
 
@@ -1364,6 +1365,276 @@ final class RecordingTranscriptionViewModelTests: XCTestCase {
         viewModel.stop()
         try await waitUntil("recording transcription completes") { viewModel.state == .completed }
         XCTAssertFalse(viewModel.canEditFileName)
+    }
+
+    // MARK: - 录音中插入图片
+
+    /// 在独立临时目录写 1×1 PNG 源图（不放进 tempDir：输出目录的内容断言要精确）。
+    private func makeSourceImages(_ names: [String]) throws -> [URL] {
+        let sourceDir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("vowky_recording_vm_src_\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: sourceDir, withIntermediateDirectories: true)
+        addTeardownBlock { try? FileManager.default.removeItem(at: sourceDir) }
+
+        let rep = try XCTUnwrap(NSBitmapImageRep(
+            bitmapDataPlanes: nil, pixelsWide: 1, pixelsHigh: 1,
+            bitsPerSample: 8, samplesPerPixel: 4, hasAlpha: true, isPlanar: false,
+            colorSpaceName: .deviceRGB, bytesPerRow: 0, bitsPerPixel: 0
+        ))
+        let png = try XCTUnwrap(rep.representation(using: .png, properties: [:]))
+        return try names.map { name in
+            let url = sourceDir.appendingPathComponent(name)
+            try png.write(to: url)
+            return url
+        }
+    }
+
+    /// 链接里的基名编码（时间戳名只含空格需要编码）
+    private func encodedLinkBase(_ textURL: URL) -> String {
+        textURL.deletingPathExtension().lastPathComponent.replacingOccurrences(of: " ", with: "%20")
+    }
+
+    func testInsertImagesCopiesIntoAssetsAndAnchors() async throws {
+        mockRecorder.samplesToEmitOnStart = [[0.1, 0.2]]
+        let sources = try makeSourceImages(["a.png", "b.png"])
+        let viewModel = makeViewModel()
+
+        viewModel.start()
+        try await waitUntil("recording starts") { viewModel.state == .recording }
+        XCTAssertTrue(viewModel.canInsertImages)
+        viewModel.insertImages(urls: sources, anchorSeconds: 3, displaySeconds: 3)
+
+        let base = try XCTUnwrap(viewModel.preparedBaseName)
+        let assets = tempDir.appendingPathComponent("\(base).assets", isDirectory: true)
+        XCTAssertTrue(FileManager.default.fileExists(atPath: assets.appendingPathComponent("img-01.png").path))
+        XCTAssertTrue(FileManager.default.fileExists(atPath: assets.appendingPathComponent("img-02.png").path))
+        XCTAssertEqual(viewModel.insertedImages.map(\.anchorSeconds), [3, 3])
+        XCTAssertEqual(viewModel.insertedImages.map(\.sequence), [1, 2])
+        XCTAssertEqual(viewModel.insertedImages.map(\.originalName), ["a.png", "b.png"])
+        XCTAssertEqual(viewModel.imageThumbnails.count, 2)
+        XCTAssertNil(viewModel.imageNote)
+
+        viewModel.cancel()
+    }
+
+    func testCompleteWritesImageMarkdownAndKeepsTranscriptPure() async throws {
+        mockRecorder.samplesToEmitOnStart = [[0.1, 0.2, 0.3]]
+        mockFinalRecognizer.recognizeResult = "终稿纯文本"
+        let sources = try makeSourceImages(["a.png", "b.png"])
+        var recordedResults: [String] = []
+        var metadataTexts: [String] = []
+        let viewModel = makeViewModel(
+            resultRecorder: { recordedResults.append($0) },
+            metadataRecorder: { text, _ in metadataTexts.append(text) }
+        )
+
+        viewModel.start()
+        try await waitUntil("recording starts") { viewModel.state == .recording }
+        viewModel.insertImages(urls: sources, anchorSeconds: 3, displaySeconds: 3)
+        viewModel.stop()
+        try await waitUntil("recording transcription completes") { viewModel.state == .completed }
+
+        let output = try XCTUnwrap(viewModel.output)
+        let linkBase = encodedLinkBase(output.textURL)
+        // 单块（短录音）→ 图片在整稿之后
+        XCTAssertEqual(
+            try String(contentsOf: output.textURL),
+            "终稿纯文本\n\n![00:03 a.png](\(linkBase).assets/img-01.png)\n\n![00:03 b.png](\(linkBase).assets/img-02.png)"
+        )
+        XCTAssertEqual(viewModel.transcriptText, "终稿纯文本")
+        XCTAssertEqual(recordedResults, ["终稿纯文本"])
+        XCTAssertEqual(metadataTexts, ["终稿纯文本"])
+        XCTAssertEqual(output.characterCount, "终稿纯文本".count)
+        XCTAssertEqual(viewModel.lastFinalSegments.map(\.text), ["终稿纯文本"])
+        // 完成态缩略图条继续显示
+        XCTAssertEqual(viewModel.insertedImages.count, 2)
+        XCTAssertFalse(viewModel.canInsertImages)
+    }
+
+    func testRenameMovesAssetsAndLinksUseNewBase() async throws {
+        mockRecorder.samplesToEmitOnStart = [[0.1, 0.2, 0.3]]
+        mockFinalRecognizer.recognizeResult = "终稿"
+        let sources = try makeSourceImages(["a.png"])
+        let viewModel = makeViewModel()
+
+        viewModel.start()
+        try await waitUntil("recording starts") { viewModel.state == .recording }
+        viewModel.insertImages(urls: sources, anchorSeconds: 1, displaySeconds: 1)
+        viewModel.fileNameDraft = "周会"
+        viewModel.stop()
+        try await waitUntil("recording transcription completes") { viewModel.state == .completed }
+
+        let contents = Set(try FileManager.default.contentsOfDirectory(atPath: tempDir.path))
+        XCTAssertEqual(contents, ["周会.md", "周会.wav", "周会.assets"], "时间戳名不该残留：\(contents)")
+        XCTAssertTrue(FileManager.default.fileExists(
+            atPath: tempDir.appendingPathComponent("周会.assets/img-01.png").path
+        ))
+        let markdown = try String(contentsOf: tempDir.appendingPathComponent("周会.md"))
+        XCTAssertTrue(markdown.contains("](周会.assets/img-01.png)"), markdown)
+        XCTAssertNil(viewModel.fileNameNote)
+    }
+
+    func testCancelDeletesInsertedImages() async throws {
+        mockRecorder.samplesToEmitOnStart = [[0.1]]
+        let sources = try makeSourceImages(["a.png", "b.png"])
+        let viewModel = makeViewModel()
+
+        viewModel.start()
+        try await waitUntil("recording starts") { viewModel.state == .recording }
+        viewModel.insertImages(urls: sources, anchorSeconds: 0.5, displaySeconds: 0.5)
+        XCTAssertEqual(viewModel.insertedImages.count, 2)
+
+        viewModel.cancel()
+
+        let contents = (try? FileManager.default.contentsOfDirectory(atPath: tempDir.path)) ?? []
+        XCTAssertTrue(contents.isEmpty, "取消后 .assets 目录不该残留：\(contents)")
+        XCTAssertTrue(viewModel.insertedImages.isEmpty)
+        XCTAssertTrue(viewModel.imageThumbnails.isEmpty)
+    }
+
+    func testRemoveInsertedImageDeletesFileAndEmptyDir() async throws {
+        mockRecorder.samplesToEmitOnStart = [[0.1]]
+        let sources = try makeSourceImages(["a.png", "b.png"])
+        let viewModel = makeViewModel()
+
+        viewModel.start()
+        try await waitUntil("recording starts") { viewModel.state == .recording }
+        viewModel.insertImages(urls: sources, anchorSeconds: 1, displaySeconds: 1)
+        let base = try XCTUnwrap(viewModel.preparedBaseName)
+        let assets = tempDir.appendingPathComponent("\(base).assets", isDirectory: true)
+        let first = viewModel.insertedImages[0]
+        let second = viewModel.insertedImages[1]
+
+        viewModel.removeInsertedImage(first)
+        XCTAssertFalse(FileManager.default.fileExists(atPath: assets.appendingPathComponent("img-01.png").path))
+        XCTAssertTrue(FileManager.default.fileExists(atPath: assets.appendingPathComponent("img-02.png").path))
+        XCTAssertEqual(viewModel.insertedImages, [second])
+        XCTAssertNil(viewModel.imageThumbnails[first.id])
+
+        viewModel.removeInsertedImage(second)
+        XCTAssertFalse(FileManager.default.fileExists(atPath: assets.path), "目录空了应一并删除")
+        XCTAssertTrue(viewModel.insertedImages.isEmpty)
+        XCTAssertTrue(viewModel.imageThumbnails.isEmpty)
+
+        // 序号不回收：再插一张仍是 img-03
+        viewModel.insertImages(urls: [sources[0]], anchorSeconds: 2, displaySeconds: 2)
+        XCTAssertEqual(viewModel.insertedImages.map(\.fileName), ["img-03.png"])
+
+        viewModel.cancel()
+    }
+
+    func testResumeSeamShiftsAudioTimeline() async throws {
+        mockRecorder.samplesToEmitOnStart = [[0.1, 0.2]]
+        let viewModel = makeViewModel()
+
+        viewModel.start()
+        try await waitUntil("recording starts") { viewModel.state == .recording }
+        viewModel.pause()
+        viewModel.resume()
+
+        // 每次 resume 注入 0.4 s 接缝静音：WAV 时间轴比窗口时钟多 0.4 s
+        XCTAssertEqual(viewModel.audioTimelineSeconds - viewModel.elapsedSeconds, 0.4, accuracy: 0.05)
+
+        viewModel.cancel()
+    }
+
+    func testStartResetsInsertedImages() async throws {
+        mockRecorder.samplesToEmitOnStart = [[0.1, 0.2, 0.3]]
+        mockFinalRecognizer.recognizeResult = "终稿"
+        let sources = try makeSourceImages(["a.png"])
+        let missing = tempDir.appendingPathComponent("does-not-exist.png")
+        let viewModel = makeViewModel()
+
+        viewModel.start()
+        try await waitUntil("recording starts") { viewModel.state == .recording }
+        viewModel.insertImages(urls: sources + [missing], anchorSeconds: 1, displaySeconds: 1)
+        XCTAssertNotNil(viewModel.imageNote)
+        viewModel.stop()
+        try await waitUntil("first recording completes") { viewModel.state == .completed }
+        XCTAssertEqual(viewModel.insertedImages.count, 1)
+
+        viewModel.start()
+        try await waitUntil("second recording starts") { viewModel.state == .recording }
+        XCTAssertTrue(viewModel.insertedImages.isEmpty)
+        XCTAssertTrue(viewModel.imageThumbnails.isEmpty)
+        XCTAssertNil(viewModel.imageNote)
+
+        viewModel.cancel()
+    }
+
+    func testDiarizedCompletePlacesImageBetweenSpeakers() async throws {
+        let diarizer = MockDiarizer()
+        diarizer.segmentsToReturn = [
+            SpeakerSegment(start: 0, end: 0.8, speaker: 0),
+            SpeakerSegment(start: 1.0, end: 1.8, speaker: 4),
+        ]
+        let sources = try makeSourceImages(["a.png"])
+        // 与 testDiarizationPostPassLabelsTranscriptAndMetadata 同形态：
+        // padding 后段1 (0,1.0)=16000 样本、段2 (0.8,2.0)=19200 样本；引擎整段调用为 32000
+        mockRecorder.samplesToEmitOnStart = [Array(repeating: Float(0.1), count: 32_000)]
+        mockFinalRecognizer.recognizeResultProvider = { samples in
+            switch samples.count {
+            case 16_000: return "甲的话"
+            case 19_200: return "乙的话"
+            default: return "原文全部"
+            }
+        }
+        let viewModel = makeViewModel(diarizer: diarizer, diarizationEnabled: true)
+
+        viewModel.start()
+        try await waitUntil("recording starts") { viewModel.state == .recording }
+        viewModel.insertImages(urls: sources, anchorSeconds: 0.5, displaySeconds: 0.5)
+        viewModel.stop()
+        try await waitUntil("recording completes") { viewModel.state == .completed }
+
+        let output = try XCTUnwrap(viewModel.output)
+        let linkBase = encodedLinkBase(output.textURL)
+        let label1 = LL("diarization.speakerLabel", 1)
+        let label2 = LL("diarization.speakerLabel", 2)
+        XCTAssertEqual(
+            try String(contentsOf: output.textURL),
+            "\(label1)甲的话\n\n![00:00 a.png](\(linkBase).assets/img-01.png)\n\n\(label2)乙的话"
+        )
+        let expectedTranscript = SpeakerSegmentComposer.compose([
+            .init(speaker: 1, text: "甲的话"),
+            .init(speaker: 2, text: "乙的话"),
+        ]) { LL("diarization.speakerLabel", $0) }
+        XCTAssertEqual(viewModel.transcriptText, expectedTranscript)
+    }
+
+    func testImageCopyFailureSetsNoteAndSkips() async throws {
+        mockRecorder.samplesToEmitOnStart = [[0.1]]
+        let missing = FileManager.default.temporaryDirectory
+            .appendingPathComponent("vowky_missing_\(UUID().uuidString).png")
+        let viewModel = makeViewModel()
+
+        viewModel.start()
+        try await waitUntil("recording starts") { viewModel.state == .recording }
+        viewModel.insertImages(urls: [missing], anchorSeconds: 1, displaySeconds: 1)
+
+        XCTAssertNotNil(viewModel.imageNote)
+        XCTAssertTrue(viewModel.insertedImages.isEmpty)
+        let contents = try FileManager.default.contentsOfDirectory(atPath: tempDir.path)
+        XCTAssertFalse(contents.contains { $0.hasSuffix(".assets") }, "全部失败不该留下空目录：\(contents)")
+
+        viewModel.cancel()
+    }
+
+    func testNoImagesLeavesTranscriptByteIdentical() async throws {
+        mockRecorder.samplesToEmitOnStart = [[0.1, 0.2, 0.3]]
+        mockFinalRecognizer.recognizeResult = "零图片终稿"
+        let viewModel = makeViewModel()
+
+        viewModel.start()
+        try await waitUntil("recording starts") { viewModel.state == .recording }
+        viewModel.stop()
+        try await waitUntil("recording transcription completes") { viewModel.state == .completed }
+
+        let output = try XCTUnwrap(viewModel.output)
+        XCTAssertEqual(try Data(contentsOf: output.textURL), Data(viewModel.transcriptText.utf8))
+        XCTAssertEqual(viewModel.transcriptText, "零图片终稿")
+        let contents = try FileManager.default.contentsOfDirectory(atPath: tempDir.path)
+        XCTAssertFalse(contents.contains { $0.hasSuffix(".assets") }, "零图片不建目录：\(contents)")
     }
 
     private func makeViewModel(

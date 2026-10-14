@@ -70,6 +70,22 @@ final class RecordingTranscriptionViewModel: ObservableObject {
     /// 录音进行中（loadingModel/recording/paused/finishing）才可编辑；完成/取消/失败/空闲只读。
     var canEditFileName: Bool { isActivelyRecording }
 
+    // MARK: 插入图片
+
+    /// 本次会话已插入的图片（按插入顺序）。start()/cancel() 清空；完成态保留供缩略图条显示。
+    @Published private(set) var insertedImages: [RecordingImageAnchor] = []
+    /// 缩略图（内存 NSImage，生成后不再访问文件）。
+    @Published private(set) var imageThumbnails: [UUID: NSImage] = [:]
+    /// 复制失败注记；下次 start 清空。
+    @Published private(set) var imageNote: String?
+    /// 只有录音中/暂停中可插图（完成、取消、生成终稿期间都不行）。
+    var canInsertImages: Bool { state == .recording || state == .paused }
+    /// 每次 resume() 注入接缝静音累加的秒数：WAV 时间轴比窗口时钟多出来的部分。
+    private var resumeSeamSeconds: TimeInterval = 0
+    /// 会话内已分配的图片序号（移除后不回收，复制失败的不占号）。
+    private var imageSequence = 0
+    private let imageAssetStore: RecordingImageAssetStore
+
     // MARK: 音频来源
 
     /// 录音来源选择（麦克风 / 系统声音 / 两者混合）。macOS<14.4 恒为麦克风。
@@ -191,6 +207,14 @@ final class RecordingTranscriptionViewModel: ObservableObject {
         accumulatedRecordingSeconds + (currentSegmentStartedAt.map { Date().timeIntervalSince($0) } ?? 0)
     }
 
+    /// WAV 时间轴秒 = 有效录音时长 + 暂停接缝静音（三条终稿路径的时间与之同轴）；internal 供单测
+    var audioTimelineSeconds: TimeInterval { effectiveRecordingSeconds + resumeSeamSeconds }
+
+    /// 当前会话的图片目录（活动会话取 activePreparedOutput，完成态取 output）；都没有 → nil
+    private var currentAssetsDirectoryURL: URL? {
+        (activePreparedOutput ?? lastPreparedFromOutput())?.assetsDirectoryURL
+    }
+
     init(
         appState: AppState,
         audioRecorder: AudioRecorderProtocol? = nil,
@@ -202,9 +226,11 @@ final class RecordingTranscriptionViewModel: ObservableObject {
         diarizer: SpeakerDiarizing? = nil,
         diarizationEnabledProvider: (() -> Bool)? = nil,
         analyzerFinalPassFactory: (() -> FileTranscribing?)? = nil,
-        analyzerAutoFinalPassProvider: (() -> AnalyzerAutoFinalPassContext?)? = nil
+        analyzerAutoFinalPassProvider: (() -> AnalyzerAutoFinalPassContext?)? = nil,
+        imageAssetStore: RecordingImageAssetStore = RecordingImageAssetStore()
     ) {
         self.appState = appState
+        self.imageAssetStore = imageAssetStore
         let micRecorder = audioRecorder ?? appState.audioRecorder
         self.audioRecorder = micRecorder
         if let recorderFactory {
@@ -463,6 +489,11 @@ final class RecordingTranscriptionViewModel: ObservableObject {
         preparedBaseName = nil
         lastDiarizationSpeakerCount = 0
         lastFinalSegments = []
+        insertedImages = []
+        imageThumbnails = [:]
+        imageNote = nil
+        resumeSeamSeconds = 0
+        imageSequence = 0
         // 终稿引擎快照：按 start 瞬间的设置裁决本次录音（与文件转录任务启动快照口径一致）
         engineFinalPassTranscriber = analyzerFinalPassFactory()
         engineAutoFinalPass = analyzerAutoFinalPassProvider()
@@ -521,6 +552,8 @@ final class RecordingTranscriptionViewModel: ObservableObject {
         stopTimer()
         resetFinalizationState()
         deletePreparedOutput(preparedOutput)
+        insertedImages = []
+        imageThumbnails = [:]
         activePreparedOutput = nil
         preparedBaseName = nil
 
@@ -556,6 +589,8 @@ final class RecordingTranscriptionViewModel: ObservableObject {
         guard canResume else { return }
         // 先注接缝静音再放行采集：真实样本经串行队列异步到达，必然排在静音之后
         sampleContinuation?.yield(Self.resumeSilenceSamples)
+        // 接缝静音进了 WAV 却不进窗口时钟：图片锚点用的 WAV 时间轴要把它补上
+        resumeSeamSeconds += Double(Self.resumeSilenceSamples.count) / 16_000
         audioRecorder.resumeRecording()
         currentSegmentStartedAt = Date()
         state = .recording
@@ -572,7 +607,11 @@ final class RecordingTranscriptionViewModel: ObservableObject {
 
     func openOutputFolder() {
         if let output {
-            NSWorkspace.shared.activateFileViewerSelecting([output.textURL, output.audioURL])
+            var items = [output.textURL, output.audioURL]
+            if FileManager.default.fileExists(atPath: output.assetsDirectoryURL.path) {
+                items.append(output.assetsDirectoryURL)
+            }
+            NSWorkspace.shared.activateFileViewerSelecting(items)
             return
         }
         if let recoveredAudioURL {
@@ -587,6 +626,74 @@ final class RecordingTranscriptionViewModel: ObservableObject {
         subtitleController.hide()
         subtitleCancellable = nil
         subtitlePacer.reset()
+    }
+
+    // MARK: - 插入图片
+
+    /// 「插入图片」按钮：按下瞬间定格锚点，再以 sheet 弹系统文件选择器（多选）。
+    /// 不用 runModal：VM 的 0.1 s 计时器跑在 default 模式，模态会冻住计时显示。
+    /// 回调前会话可能已被取消/完成/换新一轮（Cmd+Q、全零自愈），按 operationID + 状态二次守卫。
+    func insertImages(presentingWindow: NSWindow?) {
+        guard canInsertImages, let operationID = activeOperationID else { return }
+        let anchor = audioTimelineSeconds
+        let display = effectiveRecordingSeconds
+
+        let panel = NSOpenPanel()
+        panel.title = L("recording.images.pickerTitle")
+        panel.canChooseDirectories = false
+        panel.allowsMultipleSelection = true
+        panel.allowedContentTypes = RecordingImageAssetStore.allowedContentTypes
+        panel.allowsOtherFileTypes = false
+
+        let completion: (NSApplication.ModalResponse) -> Void = { [weak self] response in
+            guard response == .OK,
+                  let self,
+                  self.isActive(operationID),
+                  self.canInsertImages else { return }
+            self.insertImages(urls: panel.urls, anchorSeconds: anchor, displaySeconds: display)
+        }
+        if let presentingWindow {
+            panel.beginSheetModal(for: presentingWindow, completionHandler: completion)
+        } else {
+            panel.begin(completionHandler: completion)
+        }
+    }
+
+    /// 核心（测试/Debug 钩子入口，不弹窗）：复制图片进 <基名>.assets/ 并登记锚点。
+    /// 时刻参数为 nil 时取当前 WAV 时间轴 / 窗口时钟。单张复制失败只跳过并注记，绝不中断录音。
+    func insertImages(urls: [URL], anchorSeconds: TimeInterval? = nil, displaySeconds: TimeInterval? = nil) {
+        guard canInsertImages, let directory = currentAssetsDirectoryURL else { return }
+        let anchor = anchorSeconds ?? audioTimelineSeconds
+        let display = displaySeconds ?? effectiveRecordingSeconds
+
+        let result = imageAssetStore.copy(
+            urls,
+            into: directory,
+            startingSequence: imageSequence + 1,
+            anchorSeconds: anchor,
+            displaySeconds: display
+        )
+        imageSequence += result.anchors.count
+        insertedImages += result.anchors
+        for image in result.anchors {
+            if let thumbnail = RecordingImageThumbnailer.makeThumbnail(
+                url: directory.appendingPathComponent(image.fileName),
+                maxPixel: 96
+            ) {
+                imageThumbnails[image.id] = thumbnail
+            }
+        }
+        if result.failedCount > 0 {
+            imageNote = L("recording.note.imageCopyFailed", result.failedCount)
+        }
+    }
+
+    /// 录音中移除一张已插入的图片（删文件；目录空了一并删）。序号不回收。
+    func removeInsertedImage(_ anchor: RecordingImageAnchor) {
+        guard canInsertImages, let directory = currentAssetsDirectoryURL else { return }
+        imageAssetStore.remove(anchor, in: directory)
+        insertedImages.removeAll { $0.id == anchor.id }
+        imageThumbnails[anchor.id] = nil
     }
 
     // MARK: - 翻译
@@ -772,6 +879,8 @@ final class RecordingTranscriptionViewModel: ObservableObject {
     struct DiarizedTranscript {
         let labeledText: String
         let displaySegments: [TranslationCoordinator.FinalSegment]
+        /// 同一批逐段重识别结果的带时间块（每块都带标签；只用于与插入图片合成落盘 .md）
+        let timedBlocks: [TranscriptTimedBlock]
     }
 
     /// 录完后的说话人分离后处理。开关关/单说话人/任何失败都返回 nil（= 用无标签原文稿）。
@@ -800,6 +909,8 @@ final class RecordingTranscriptionViewModel: ObservableObject {
             guard speakerCount > 1 else { return nil }
 
             var labeled: [SpeakerSegmentComposer.LabeledSegment] = []
+            // 与 labeled 一一对应的段起点（WAV 时间轴秒）；不改 LabeledSegment 结构
+            var labeledStarts: [TimeInterval] = []
             for (index, segment) in segments.enumerated() {
                 guard isActive(operationID) else { return nil }
                 diarizationPhaseText = L("diarization.status.relabeling", index + 1, segments.count)
@@ -829,6 +940,7 @@ final class RecordingTranscriptionViewModel: ObservableObject {
                 }
                 if !text.isEmpty {
                     labeled.append(.init(speaker: segment.speaker, text: text))
+                    labeledStarts.append(segment.start)
                 }
             }
             guard isActive(operationID) else { return nil }
@@ -838,15 +950,27 @@ final class RecordingTranscriptionViewModel: ObservableObject {
             // 显示段落与 labeled 全文同源：同一批逐段重识别结果。
             // 标签只在说话人变化处出现（与 compose 的连续同人合并口径一致）。
             var displaySegments: [TranslationCoordinator.FinalSegment] = []
+            var timedBlocks: [TranscriptTimedBlock] = []
             var previousSpeaker: Int?
-            for segment in labeled where !segment.text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+            for (index, segment) in labeled.enumerated()
+            where !segment.text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
                 let label = segment.speaker != previousSpeaker
                     ? LL("diarization.speakerLabel", segment.speaker)
                     : nil
                 displaySegments.append(.init(speakerLabel: label, text: segment.text))
+                timedBlocks.append(.init(
+                    start: labeledStarts[index],
+                    text: segment.text,
+                    speakerLabel: LL("diarization.speakerLabel", segment.speaker),
+                    startsParagraph: segment.speaker != previousSpeaker
+                ))
                 previousSpeaker = segment.speaker
             }
-            return DiarizedTranscript(labeledText: composed, displaySegments: displaySegments)
+            return DiarizedTranscript(
+                labeledText: composed,
+                displaySegments: displaySegments,
+                timedBlocks: timedBlocks
+            )
         } catch {
             NSLog("[VowKy][Recording] 分离后处理失败，使用无标签文稿: \(error.localizedDescription)")
             if isActive(operationID) {
@@ -1038,7 +1162,9 @@ final class RecordingTranscriptionViewModel: ObservableObject {
             }
 
             recordingStartedAt = preparedOutput.startedAt
-            currentSegmentStartedAt = recordingStartedAt
+            // 计时从后端真正开始采样算起（prepareOutput 之前的 startedAt 会早 0.1–2 s，图片锚点会系统性偏晚）；
+            // recordingStartedAt / output.startedAt / 字幕实录表头仍用原 startedAt
+            currentSegmentStartedAt = Date()
             state = .recording
             startTimer()
             syncSubtitle()
@@ -1163,8 +1289,27 @@ final class RecordingTranscriptionViewModel: ObservableObject {
         let labeled = diarized?.labeledText.trimmingCharacters(in: .whitespacesAndNewlines)
         let finalText = (labeled?.isEmpty == false) ? labeled! : plainText
 
+        // 终稿带时间块（与 finalText 同优先级）：分离 > 极速引擎整稿（阶段 1 降级为单块）> SenseVoice 分块
+        let timedBlocks: [TranscriptTimedBlock]
+        if labeled?.isEmpty == false, let diarized {
+            timedBlocks = diarized.timedBlocks
+        } else if let analyzerText, !analyzerText.isEmpty {
+            timedBlocks = [.init(start: 0, text: analyzerText, speakerLabel: nil, startsParagraph: false)]
+        } else {
+            timedBlocks = result.finalSegments
+        }
+        // 图片只进落盘 .md（链接按改名后的基名生成）；窗口/历史/翻译/字数一律纯文本。
+        // 零图片时直接写 finalText，与改动前逐字节一致。
+        let markdown = insertedImages.isEmpty
+            ? finalText
+            : RecordingTranscriptComposer.compose(
+                blocks: timedBlocks,
+                images: insertedImages,
+                textURL: preparedOutput.textURL
+            )
+
         do {
-            try outputStore.writeTranscript(finalText, to: preparedOutput.textURL)
+            try outputStore.writeTranscript(markdown, to: preparedOutput.textURL)
             transcriptText = finalText
 
             // 有效录音时长（不含暂停、不含最终稿生成耗时）
@@ -1207,6 +1352,10 @@ final class RecordingTranscriptionViewModel: ObservableObject {
             if customNameApplied {
                 // 只记 0/1，绝不上报文件名
                 doneData["named"] = 1
+            }
+            if !insertedImages.isEmpty {
+                // 只记数量，绝不上报文件名
+                doneData["images"] = insertedImages.count
             }
             AnalyticsService.shared.track("rec_transcribe_done", data: doneData)
 
@@ -1289,8 +1438,9 @@ final class RecordingTranscriptionViewModel: ObservableObject {
                size > 44 {
                 recoveredAudioURL = prepared.audioURL
             } else {
-                // 没有有效音频，wav 文件也清掉
+                // 没有有效音频，wav 文件也清掉（插入的图片目录随之清掉；音频保留时图片目录也保留）
                 try? FileManager.default.removeItem(at: prepared.audioURL)
+                try? FileManager.default.removeItem(at: prepared.assetsDirectoryURL)
             }
         }
         state = .failed(message)
@@ -1436,6 +1586,7 @@ final class RecordingTranscriptionViewModel: ObservableObject {
         guard let preparedOutput else { return }
         try? FileManager.default.removeItem(at: preparedOutput.textURL)
         try? FileManager.default.removeItem(at: preparedOutput.audioURL)
+        try? FileManager.default.removeItem(at: preparedOutput.assetsDirectoryURL)
     }
 }
 

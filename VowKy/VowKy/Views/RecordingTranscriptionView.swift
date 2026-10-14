@@ -16,6 +16,9 @@ final class RecordingTranscriptionWindowController {
     /// 供 AppDelegate.applicationShouldTerminate 检查/驱动当前的录音流程。
     var activeViewModel: RecordingTranscriptionViewModel? { viewModel }
 
+    /// 录音窗口本身（「插入图片」的文件选择器以 sheet 挂在它上面）。
+    var hostWindow: NSWindow? { window }
+
     /// - Parameter startAction: 窗口就绪后如何开录；nil = 普通 `start()`（自愈重启后改走 `startAfterSelfHeal`）。
     func showWindow(appState: AppState, startAction: ((RecordingTranscriptionViewModel) -> Void)? = nil) {
         NSApp.setActivationPolicy(.regular)
@@ -499,6 +502,75 @@ struct RecordingTranscriptionView: View {
         )
     }
 
+    /// 转写卡底部「已插入图片」条：张数 + 横向缩略图（带 mm:ss），录音中可点 × 移除。样式对齐 saveAsRow。
+    private var insertedImagesRow: some View {
+        HStack(spacing: 8) {
+            Label(loc.string("recording.images.count", viewModel.insertedImages.count), systemImage: "photo")
+                .font(.system(size: 12, weight: .semibold))
+                .foregroundColor(TranscriptionTheme.textSecondary)
+                .fixedSize()
+
+            ScrollView(.horizontal, showsIndicators: false) {
+                HStack(spacing: 8) {
+                    ForEach(viewModel.insertedImages) { image in
+                        insertedImageThumbnail(image)
+                    }
+                }
+                // 给右上角 × 按钮的外溢留出空间，避免被 ScrollView 裁掉
+                .padding(.top, 6)
+                .padding(.trailing, 6)
+            }
+        }
+        .padding(.horizontal, 10)
+        .padding(.vertical, 6)
+        .background(
+            RoundedRectangle(cornerRadius: 10)
+                .fill(TranscriptionTheme.secondaryBackground)
+        )
+    }
+
+    private func insertedImageThumbnail(_ image: RecordingImageAnchor) -> some View {
+        VStack(spacing: 2) {
+            Group {
+                if let thumbnail = viewModel.imageThumbnails[image.id] {
+                    Image(nsImage: thumbnail)
+                        .resizable()
+                        .aspectRatio(contentMode: .fill)
+                } else {
+                    Image(systemName: "photo")
+                        .font(.system(size: 14))
+                        .foregroundColor(TranscriptionTheme.textMuted)
+                }
+            }
+            .frame(width: 36, height: 36)
+            .background(TranscriptionTheme.cardBackground)
+            .clipShape(RoundedRectangle(cornerRadius: 6))
+            .overlay(alignment: .topTrailing) {
+                if viewModel.canInsertImages {
+                    Button {
+                        viewModel.removeInsertedImage(image)
+                    } label: {
+                        Image(systemName: "xmark")
+                    }
+                    .buttonStyle(TranscriptionIconButtonStyle(tint: TranscriptionTheme.textMuted))
+                    .scaleEffect(0.7)
+                    .offset(x: 8, y: -8)
+                    .help(loc.string("recording.images.remove"))
+                }
+            }
+
+            Text(insertedImageTimeText(image.displaySeconds))
+                .font(.system(size: 10, design: .monospaced))
+                .foregroundColor(TranscriptionTheme.textMuted)
+        }
+    }
+
+    /// 与落盘 .md 的 alt 文本同口径：displaySeconds 向下取整的 mm:ss
+    private func insertedImageTimeText(_ seconds: TimeInterval) -> String {
+        let totalSeconds = max(0, Int(seconds.rounded(.down)))
+        return String(format: "%02d:%02d", totalSeconds / 60, totalSeconds % 60)
+    }
+
     private func formatChip(_ text: String) -> some View {
         Text(text)
             .font(.system(size: 10, weight: .bold, design: .monospaced))
@@ -601,6 +673,13 @@ struct RecordingTranscriptionView: View {
                 }
 
                 if let note = viewModel.fileNameNote {
+                    Text(note)
+                        .font(.system(size: 10, weight: .medium))
+                        .foregroundColor(TranscriptionTheme.warning)
+                        .lineLimit(1)
+                }
+
+                if let note = viewModel.imageNote {
                     Text(note)
                         .font(.system(size: 10, weight: .medium))
                         .foregroundColor(TranscriptionTheme.warning)
@@ -718,6 +797,10 @@ struct RecordingTranscriptionView: View {
             .frame(minHeight: 128, maxHeight: .infinity)
             .clipShape(RoundedRectangle(cornerRadius: 10))
 
+            if !viewModel.insertedImages.isEmpty {
+                insertedImagesRow
+            }
+
             saveAsRow
         }
         .padding(12)
@@ -784,6 +867,17 @@ struct RecordingTranscriptionView: View {
                     }
                     .buttonStyle(TranscriptionPrimaryButtonStyle())
                 }
+            }
+
+            if viewModel.canInsertImages {
+                Button {
+                    viewModel.insertImages(presentingWindow: RecordingTranscriptionWindowController.shared.hostWindow)
+                } label: {
+                    Label(loc.string("recording.button.insertImages"), systemImage: "photo.badge.plus")
+                }
+                .buttonStyle(TranscriptionSecondaryButtonStyle())
+                .keyboardShortcut("i", modifiers: .command)
+                .help(loc.string("recording.images.help"))
             }
 
             Spacer()
