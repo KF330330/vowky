@@ -1,3 +1,6 @@
+import CoreGraphics
+import ImageIO
+import UniformTypeIdentifiers
 import XCTest
 @testable import VowKy
 
@@ -103,5 +106,64 @@ final class RecordingImageAssetStoreTests: XCTestCase {
             startedAt: Date()
         )
         XCTAssertEqual(prepared.assetsDirectoryURL.lastPathComponent, "会议.assets")
+    }
+
+    /// 纯红位图（宽 × 高），供写 JPEG/PNG 用。
+    private func makeCGImage(width: Int, height: Int) throws -> CGImage {
+        let context = try XCTUnwrap(CGContext(
+            data: nil, width: width, height: height, bitsPerComponent: 8, bytesPerRow: 0,
+            space: CGColorSpaceCreateDeviceRGB(), bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue
+        ))
+        context.setFillColor(CGColor(red: 1, green: 0, blue: 0, alpha: 1))
+        context.fill(CGRect(x: 0, y: 0, width: width, height: height))
+        return try XCTUnwrap(context.makeImage())
+    }
+
+    func testThumbnailHonorsExifOrientation() throws {
+        let image = try makeCGImage(width: 4, height: 2)
+
+        // JPEG + EXIF 方向 6（手机竖拍：像素横放、显示时顺时针转 90°）
+        let jpegURL = sourceDir.appendingPathComponent("rotated.jpg")
+        let jpegDest = try XCTUnwrap(CGImageDestinationCreateWithURL(
+            jpegURL as CFURL, UTType.jpeg.identifier as CFString, 1, nil
+        ))
+        CGImageDestinationAddImage(jpegDest, image, [kCGImagePropertyOrientation: 6] as CFDictionary)
+        XCTAssertTrue(CGImageDestinationFinalize(jpegDest))
+        // 前置：方向确实写进了文件
+        let source = try XCTUnwrap(CGImageSourceCreateWithURL(jpegURL as CFURL, nil))
+        let props = try XCTUnwrap(CGImageSourceCopyPropertiesAtIndex(source, 0, nil) as? [CFString: Any])
+        XCTAssertEqual(props[kCGImagePropertyOrientation] as? Int, 6)
+
+        let rotated = try XCTUnwrap(RecordingImageThumbnailer.makeThumbnail(url: jpegURL, maxPixel: 96))
+        XCTAssertLessThan(rotated.size.width, rotated.size.height, "按 EXIF 旋转后应为竖图：\(rotated.size)")
+
+        // 对照：同尺寸 PNG（无方向）保持横图
+        let pngURL = sourceDir.appendingPathComponent("plain.png")
+        let pngDest = try XCTUnwrap(CGImageDestinationCreateWithURL(
+            pngURL as CFURL, UTType.png.identifier as CFString, 1, nil
+        ))
+        CGImageDestinationAddImage(pngDest, image, nil)
+        XCTAssertTrue(CGImageDestinationFinalize(pngDest))
+        let plain = try XCTUnwrap(RecordingImageThumbnailer.makeThumbnail(url: pngURL, maxPixel: 96))
+        XCTAssertGreaterThan(plain.size.width, plain.size.height, "\(plain.size)")
+    }
+}
+
+/// copyItem 按源文件名卡在信号量上直到 release：精确控制跨会话图片批次的完成顺序（RecordingTranscriptionViewModelTests 用）。
+final class GatedFileManager: FileManager {
+    private let lock = NSLock()
+    private let gates: [String: DispatchSemaphore]   // 被拦的源文件名 → 闸；init 后只读
+    private var completed: Set<String> = []          // lock 保护
+    init(blocked: Set<String>) {
+        gates = Dictionary(uniqueKeysWithValues: blocked.map { ($0, DispatchSemaphore(value: 0)) })
+        super.init()
+    }
+    func release(_ name: String) { gates[name]?.signal() }
+    func isCompleted(_ name: String) -> Bool { lock.lock(); defer { lock.unlock() }; return completed.contains(name) }
+    override func copyItem(at srcURL: URL, to dstURL: URL) throws {
+        let name = srcURL.lastPathComponent
+        gates[name]?.wait()
+        try super.copyItem(at: srcURL, to: dstURL)
+        lock.lock(); completed.insert(name); lock.unlock()
     }
 }

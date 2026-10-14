@@ -28,6 +28,9 @@ struct TranscriptTimedBlock: Equatable {
     let speakerLabel: String?
     /// 与前一块之间：true → "\n\n"（并输出标签），false → "\n"；首块按 true 处理
     let startsParagraph: Bool
+    /// 与前一块之间无分隔符（同段落内相邻句，快速引擎路径用）。仅 startsParagraph == false 时有意义；
+    /// 前一项是图片时仍另起段落（"\n\n"）。默认 false = 阶段 1 行为。
+    var joinsInline: Bool = false
 }
 
 enum RecordingTranscriptComposer {
@@ -64,6 +67,8 @@ enum RecordingTranscriptComposer {
             if !isFirstItem {
                 if previousItemWasImage {
                     output += "\n\n"
+                } else if block.joinsInline {
+                    // 行内相连，无分隔符
                 } else {
                     output += block.startsParagraph ? "\n\n" : "\n"
                 }
@@ -181,9 +186,17 @@ struct RecordingImageAssetStore {
         return (anchors, failedCount)
     }
 
-    /// 删 directory/anchor.fileName；目录随之为空则删目录。
-    func remove(_ anchor: RecordingImageAnchor, in directory: URL) {
+    /// 删 directory/anchor.fileName；removeDirectoryIfEmpty 为 true 且目录随之为空则删目录。
+    /// 有图片批次仍在后台复制时调用方传 false（否则在途 copy 的目录可能被删）。
+    func remove(_ anchor: RecordingImageAnchor, in directory: URL, removeDirectoryIfEmpty: Bool = true) {
         try? fileManager.removeItem(at: directory.appendingPathComponent(anchor.fileName))
+        if removeDirectoryIfEmpty {
+            self.removeDirectoryIfEmpty(directory)
+        }
+    }
+
+    /// 目录存在且为空 → 删目录；不存在或非空 → 不动。
+    func removeDirectoryIfEmpty(_ directory: URL) {
         if let contents = try? fileManager.contentsOfDirectory(atPath: directory.path), contents.isEmpty {
             try? fileManager.removeItem(at: directory)
         }
@@ -192,12 +205,14 @@ struct RecordingImageAssetStore {
 
 enum RecordingImageThumbnailer {
     /// ImageIO CGImageSourceCreateThumbnailAtIndex（kCGImageSourceThumbnailMaxPixelSize = maxPixel，
-    /// kCGImageSourceCreateThumbnailFromImageAlways = true），失败回 nil
+    /// kCGImageSourceCreateThumbnailFromImageAlways = true，kCGImageSourceCreateThumbnailWithTransform = true），失败回 nil
     static func makeThumbnail(url: URL, maxPixel: Int) -> NSImage? {
         guard let source = CGImageSourceCreateWithURL(url as CFURL, nil) else { return nil }
         let options: [CFString: Any] = [
             kCGImageSourceThumbnailMaxPixelSize: maxPixel,
             kCGImageSourceCreateThumbnailFromImageAlways: true,
+            // 按 EXIF 方向旋转/翻转（手机竖拍 JPEG 不再横躺）；只影响窗口缩略图，落盘原图不动
+            kCGImageSourceCreateThumbnailWithTransform: true,
         ]
         guard let cgImage = CGImageSourceCreateThumbnailAtIndex(source, 0, options as CFDictionary) else {
             return nil

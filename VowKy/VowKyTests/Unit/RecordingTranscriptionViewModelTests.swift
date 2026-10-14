@@ -553,9 +553,10 @@ final class RecordingTranscriptionViewModelTests: XCTestCase {
 
     /// 录 2 秒到完成，注入极速引擎终稿转写器 mock。
     private func runRecordingToCompletion(
-        analyzerPass: MockAnalyzerFinalPassTranscribing,
+        analyzerPass: FileTranscribing,
         diarizer: SpeakerDiarizing? = nil,
         diarizationEnabled: Bool = false,
+        beforeStop: (RecordingTranscriptionViewModel) async -> Void = { _ in },
         recognizer: @escaping ([Float]) -> String? = { _ in "本地终稿" }
     ) async throws -> RecordingTranscriptionViewModel {
         mockRecorder.samplesToEmitOnStart = [Array(repeating: Float(0.1), count: 32_000)]
@@ -567,6 +568,7 @@ final class RecordingTranscriptionViewModelTests: XCTestCase {
         )
         viewModel.start()
         try await waitUntil("recording starts") { viewModel.state == .recording }
+        await beforeStop(viewModel)
         viewModel.stop()
         try await waitUntil("recording completes") { viewModel.state == .completed }
         return viewModel
@@ -633,6 +635,118 @@ final class RecordingTranscriptionViewModelTests: XCTestCase {
 
         XCTAssertEqual(analyzerPass.transcribeCallCount, 0, "分离开启（即使失败）也恒本地引擎")
         XCTAssertEqual(viewModel.transcriptText, "本地终稿")
+    }
+
+    // MARK: - 极速引擎时间块与插图定位（阶段 2A）
+
+    private func timedBlock(_ start: TimeInterval, _ text: String, _ afterNewline: Bool) -> TimedTranscriptBlock {
+        TimedTranscriptBlock(start: start, text: text, afterNewline: afterNewline)
+    }
+
+    func testAnalyzerTimedFinalPassPlacesImageBetweenBlocks() async throws {
+        let analyzerPass = MockTimedAnalyzerFinalPassTranscribing(TimedTranscript(
+            text: "第一句。第二句。\n第三句。",
+            blocks: [
+                timedBlock(0, "第一句。", false),
+                timedBlock(2, "第二句。", false),
+                timedBlock(5, "第三句。", true),
+            ]
+        ))
+        let sources = try makeSourceImages(["a.png"])
+        let viewModel = try await runRecordingToCompletion(analyzerPass: analyzerPass, beforeStop: { viewModel in
+            viewModel.insertImages(urls: sources, anchorSeconds: 1, displaySeconds: 1)
+            await viewModel.awaitPendingImageWork()
+        })
+
+        let output = try XCTUnwrap(viewModel.output)
+        let linkBase = encodedLinkBase(output.textURL)
+        XCTAssertEqual(
+            try String(contentsOf: output.textURL),
+            "第一句。\n\n![00:01 a.png](\(linkBase).assets/img-01.png)\n\n第二句。\n第三句。"
+        )
+        XCTAssertEqual(viewModel.transcriptText, "第一句。第二句。\n第三句。")
+        XCTAssertEqual(
+            viewModel.lastFinalSegments,
+            [TranslationCoordinator.FinalSegment(speakerLabel: nil, text: viewModel.transcriptText)]
+        )
+        XCTAssertEqual(analyzerPass.transcribeTimedCallCount, 1)
+    }
+
+    func testAnalyzerTimedFinalPassImageBeforeFirstBlockGoesToTop() async throws {
+        let analyzerPass = MockTimedAnalyzerFinalPassTranscribing(TimedTranscript(
+            text: "第一句。第二句。",
+            blocks: [
+                timedBlock(0.8, "第一句。", false),
+                timedBlock(3, "第二句。", false),
+            ]
+        ))
+        let sources = try makeSourceImages(["a.png"])
+        let viewModel = try await runRecordingToCompletion(analyzerPass: analyzerPass, beforeStop: { viewModel in
+            viewModel.insertImages(urls: sources, anchorSeconds: 0.5, displaySeconds: 0.5)
+            await viewModel.awaitPendingImageWork()
+        })
+
+        let output = try XCTUnwrap(viewModel.output)
+        let linkBase = encodedLinkBase(output.textURL)
+        XCTAssertEqual(
+            try String(contentsOf: output.textURL),
+            "![00:00 a.png](\(linkBase).assets/img-01.png)\n\n第一句。第二句。"
+        )
+        XCTAssertEqual(viewModel.transcriptText, "第一句。第二句。")
+    }
+
+    func testAnalyzerTimedFinalPassZeroImagesWritesTextVerbatim() async throws {
+        let analyzerPass = MockTimedAnalyzerFinalPassTranscribing(TimedTranscript(
+            text: "第一句。第二句。\n第三句。",
+            blocks: [
+                timedBlock(0, "第一句。", false),
+                timedBlock(2, "第二句。", false),
+                timedBlock(5, "第三句。", true),
+            ]
+        ))
+        let viewModel = try await runRecordingToCompletion(analyzerPass: analyzerPass)
+
+        let output = try XCTUnwrap(viewModel.output)
+        XCTAssertEqual(viewModel.transcriptText, "第一句。第二句。\n第三句。")
+        XCTAssertEqual(try Data(contentsOf: output.textURL), Data(viewModel.transcriptText.utf8))
+        XCTAssertEqual(analyzerPass.transcribeTimedCallCount, 1)
+    }
+
+    func testAnalyzerTimedFinalPassInconsistentBlocksDegradeToSingleBlock() async throws {
+        let analyzerPass = MockTimedAnalyzerFinalPassTranscribing(TimedTranscript(
+            text: "甲乙",
+            blocks: [timedBlock(0, "甲", false)]
+        ))
+        let sources = try makeSourceImages(["a.png"])
+        let viewModel = try await runRecordingToCompletion(analyzerPass: analyzerPass, beforeStop: { viewModel in
+            viewModel.insertImages(urls: sources, anchorSeconds: 1, displaySeconds: 1)
+            await viewModel.awaitPendingImageWork()
+        })
+
+        let output = try XCTUnwrap(viewModel.output)
+        let linkBase = encodedLinkBase(output.textURL)
+        XCTAssertEqual(
+            try String(contentsOf: output.textURL),
+            "甲乙\n\n![00:01 a.png](\(linkBase).assets/img-01.png)"
+        )
+        XCTAssertEqual(viewModel.transcriptText, "甲乙")
+    }
+
+    func testAnalyzerStringOnlyTranscriberKeepsSingleBlockPlacement() async throws {
+        let analyzerPass = MockAnalyzerFinalPassTranscribing(.success("极速引擎终稿"))
+        let sources = try makeSourceImages(["a.png"])
+        let viewModel = try await runRecordingToCompletion(analyzerPass: analyzerPass, beforeStop: { viewModel in
+            viewModel.insertImages(urls: sources, anchorSeconds: 1, displaySeconds: 1)
+            await viewModel.awaitPendingImageWork()
+        })
+
+        let output = try XCTUnwrap(viewModel.output)
+        let linkBase = encodedLinkBase(output.textURL)
+        XCTAssertEqual(
+            try String(contentsOf: output.textURL),
+            "极速引擎终稿\n\n![00:01 a.png](\(linkBase).assets/img-01.png)"
+        )
+        XCTAssertEqual(analyzerPass.transcribeCallCount, 1)
     }
 
     // MARK: - auto 模式终稿路由（语言=「自动」，2026-08-02）
@@ -1403,6 +1517,7 @@ final class RecordingTranscriptionViewModelTests: XCTestCase {
         try await waitUntil("recording starts") { viewModel.state == .recording }
         XCTAssertTrue(viewModel.canInsertImages)
         viewModel.insertImages(urls: sources, anchorSeconds: 3, displaySeconds: 3)
+        await viewModel.awaitPendingImageWork()
 
         let base = try XCTUnwrap(viewModel.preparedBaseName)
         let assets = tempDir.appendingPathComponent("\(base).assets", isDirectory: true)
@@ -1431,6 +1546,7 @@ final class RecordingTranscriptionViewModelTests: XCTestCase {
         viewModel.start()
         try await waitUntil("recording starts") { viewModel.state == .recording }
         viewModel.insertImages(urls: sources, anchorSeconds: 3, displaySeconds: 3)
+        await viewModel.awaitPendingImageWork()
         viewModel.stop()
         try await waitUntil("recording transcription completes") { viewModel.state == .completed }
 
@@ -1460,6 +1576,7 @@ final class RecordingTranscriptionViewModelTests: XCTestCase {
         viewModel.start()
         try await waitUntil("recording starts") { viewModel.state == .recording }
         viewModel.insertImages(urls: sources, anchorSeconds: 1, displaySeconds: 1)
+        await viewModel.awaitPendingImageWork()
         viewModel.fileNameDraft = "周会"
         viewModel.stop()
         try await waitUntil("recording transcription completes") { viewModel.state == .completed }
@@ -1482,6 +1599,7 @@ final class RecordingTranscriptionViewModelTests: XCTestCase {
         viewModel.start()
         try await waitUntil("recording starts") { viewModel.state == .recording }
         viewModel.insertImages(urls: sources, anchorSeconds: 0.5, displaySeconds: 0.5)
+        await viewModel.awaitPendingImageWork()
         XCTAssertEqual(viewModel.insertedImages.count, 2)
 
         viewModel.cancel()
@@ -1500,6 +1618,7 @@ final class RecordingTranscriptionViewModelTests: XCTestCase {
         viewModel.start()
         try await waitUntil("recording starts") { viewModel.state == .recording }
         viewModel.insertImages(urls: sources, anchorSeconds: 1, displaySeconds: 1)
+        await viewModel.awaitPendingImageWork()
         let base = try XCTUnwrap(viewModel.preparedBaseName)
         let assets = tempDir.appendingPathComponent("\(base).assets", isDirectory: true)
         let first = viewModel.insertedImages[0]
@@ -1518,6 +1637,7 @@ final class RecordingTranscriptionViewModelTests: XCTestCase {
 
         // 序号不回收：再插一张仍是 img-03
         viewModel.insertImages(urls: [sources[0]], anchorSeconds: 2, displaySeconds: 2)
+        await viewModel.awaitPendingImageWork()
         XCTAssertEqual(viewModel.insertedImages.map(\.fileName), ["img-03.png"])
 
         viewModel.cancel()
@@ -1548,6 +1668,7 @@ final class RecordingTranscriptionViewModelTests: XCTestCase {
         viewModel.start()
         try await waitUntil("recording starts") { viewModel.state == .recording }
         viewModel.insertImages(urls: sources + [missing], anchorSeconds: 1, displaySeconds: 1)
+        await viewModel.awaitPendingImageWork()
         XCTAssertNotNil(viewModel.imageNote)
         viewModel.stop()
         try await waitUntil("first recording completes") { viewModel.state == .completed }
@@ -1584,6 +1705,7 @@ final class RecordingTranscriptionViewModelTests: XCTestCase {
         viewModel.start()
         try await waitUntil("recording starts") { viewModel.state == .recording }
         viewModel.insertImages(urls: sources, anchorSeconds: 0.5, displaySeconds: 0.5)
+        await viewModel.awaitPendingImageWork()
         viewModel.stop()
         try await waitUntil("recording completes") { viewModel.state == .completed }
 
@@ -1611,6 +1733,7 @@ final class RecordingTranscriptionViewModelTests: XCTestCase {
         viewModel.start()
         try await waitUntil("recording starts") { viewModel.state == .recording }
         viewModel.insertImages(urls: [missing], anchorSeconds: 1, displaySeconds: 1)
+        await viewModel.awaitPendingImageWork()
 
         XCTAssertNotNil(viewModel.imageNote)
         XCTAssertTrue(viewModel.insertedImages.isEmpty)
@@ -1637,6 +1760,135 @@ final class RecordingTranscriptionViewModelTests: XCTestCase {
         XCTAssertFalse(contents.contains { $0.hasSuffix(".assets") }, "零图片不建目录：\(contents)")
     }
 
+    // MARK: - 图片后台复制串行链（阶段 2B）
+
+    private func startRecordingWithImages(_ names: [String], imageAssetStore: RecordingImageAssetStore = RecordingImageAssetStore())
+        async throws -> (RecordingTranscriptionViewModel, [URL]) {
+        mockRecorder.samplesToEmitOnStart = [[0.1]]
+        let sources = try makeSourceImages(names)
+        let viewModel = makeViewModel(imageAssetStore: imageAssetStore)
+        viewModel.start()
+        try await waitUntil("recording starts") { viewModel.state == .recording }
+        return (viewModel, sources)
+    }
+
+    func testInsertImagesCompletesOffMainAndIsAwaitable() async throws {
+        let (viewModel, sources) = try await startRecordingWithImages(["a.png", "b.png"])
+        viewModel.insertImages(urls: sources, anchorSeconds: 1, displaySeconds: 1)
+        XCTAssertEqual(viewModel.pendingImageInsertions, 1, "立即返回：批次在途")
+        XCTAssertTrue(viewModel.insertedImages.isEmpty, "尚未登记")
+        await viewModel.awaitPendingImageWork()
+        XCTAssertEqual(viewModel.insertedImages.count, 2)
+        XCTAssertEqual(viewModel.imageThumbnails.count, 2)
+        XCTAssertEqual(viewModel.pendingImageInsertions, 0)
+        viewModel.cancel()
+    }
+
+    func testSequentialInsertsKeepSequenceOrder() async throws {
+        let (viewModel, sources) = try await startRecordingWithImages(["a.png", "b.png", "c.png"])
+        viewModel.insertImages(urls: [sources[0]], anchorSeconds: 1, displaySeconds: 1)
+        viewModel.insertImages(urls: [sources[1], sources[2]], anchorSeconds: 2, displaySeconds: 2)
+        await viewModel.awaitPendingImageWork()
+        XCTAssertEqual(viewModel.insertedImages.map(\.fileName), ["img-01.png", "img-02.png", "img-03.png"])
+        XCTAssertEqual(viewModel.insertedImages.map(\.sequence), [1, 2, 3])
+        XCTAssertEqual(viewModel.insertedImages.map(\.anchorSeconds), [1, 2, 2])
+        XCTAssertEqual(viewModel.pendingImageInsertions, 0)
+        viewModel.cancel()
+    }
+
+    func testCancelWhileImageWorkPendingLeavesNoAssets() async throws {
+        let (viewModel, sources) = try await startRecordingWithImages(["a.png", "b.png"])
+        viewModel.insertImages(urls: sources, anchorSeconds: 1, displaySeconds: 1)
+        viewModel.cancel()
+        await viewModel.awaitPendingImageWork()   // cancel() 不清链：在途任务跑完并自清理后才返回
+        XCTAssertEqual((try? FileManager.default.contentsOfDirectory(atPath: tempDir.path)) ?? [], [], "在途批次被取消后不该残留文件/目录")
+        XCTAssertTrue(viewModel.insertedImages.isEmpty)
+        XCTAssertEqual(viewModel.pendingImageInsertions, 0)
+    }
+
+    func testStopWaitsForPendingImageWorkBeforeWritingMarkdown() async throws {
+        mockFinalRecognizer.recognizeResult = "终稿"
+        let (viewModel, sources) = try await startRecordingWithImages(["a.png", "b.png"])
+        viewModel.fileNameDraft = "会议"
+        viewModel.insertImages(urls: sources, anchorSeconds: 1, displaySeconds: 1)
+        viewModel.stop()
+        try await waitUntil("recording transcription completes") { viewModel.state == .completed }
+        let markdown = try String(contentsOf: tempDir.appendingPathComponent("会议.md"))
+        for name in ["img-01.png", "img-02.png"] { XCTAssertTrue(markdown.contains("](会议.assets/\(name))"), markdown) }
+        XCTAssertEqual(try Set(FileManager.default.contentsOfDirectory(atPath: tempDir.path)), ["会议.md", "会议.wav", "会议.assets"])
+        XCTAssertEqual(viewModel.insertedImages.count, 2)
+    }
+
+    func testRemoveInsertedImageKeepsDirectoryWhileBatchPending() async throws {
+        let (viewModel, sources) = try await startRecordingWithImages(["a.png", "b.png"])
+        let assets = try tempDir.appendingPathComponent("\(XCTUnwrap(viewModel.preparedBaseName)).assets", isDirectory: true)
+        viewModel.insertImages(urls: [sources[0]], anchorSeconds: 1, displaySeconds: 1)
+        await viewModel.awaitPendingImageWork()
+        let first = try XCTUnwrap(viewModel.insertedImages.first)
+        viewModel.insertImages(urls: [sources[1]], anchorSeconds: 2, displaySeconds: 2)
+        viewModel.removeInsertedImage(first)
+        XCTAssertTrue(FileManager.default.fileExists(atPath: assets.path), "第 2 批在途时移除不得删目录")
+        await viewModel.awaitPendingImageWork()
+        XCTAssertTrue(FileManager.default.fileExists(atPath: assets.appendingPathComponent("img-02.png").path))
+        XCTAssertFalse(FileManager.default.fileExists(atPath: assets.appendingPathComponent("img-01.png").path))
+        XCTAssertEqual(viewModel.insertedImages.map(\.fileName), ["img-02.png"])
+        viewModel.cancel()
+    }
+
+    func testNewSessionDrainsStaleImageWorkBeforePreparingOutput() async throws {
+        let gated = GatedFileManager(blocked: ["a.png", "b.png"])
+        addTeardownBlock { gated.release("a.png"); gated.release("b.png") }   // 失败时也不留卡死的线程
+        let (viewModel, sources) = try await startRecordingWithImages(["a.png", "b.png"], imageAssetStore: RecordingImageAssetStore(fileManager: gated))
+        try Data("stale-A".utf8).write(to: sources[0])   // 与 b.png 字节不同：证明 B 的 img-01 不是 A 的遗留
+        let baseA = try XCTUnwrap(viewModel.preparedBaseName)
+        viewModel.insertImages(urls: [sources[0]], anchorSeconds: 1, displaySeconds: 1)   // 会话 A：复制卡在闸上 → 取消
+        viewModel.cancel()
+        viewModel.start()   // 会话 B：同秒立即重开
+        try await Task.sleep(nanoseconds: 300_000_000)
+        XCTAssertNil(viewModel.preparedBaseName, "A 的在途任务未排空时 B 不得 prepareOutput")
+        XCTAssertNotEqual(viewModel.state, .recording)
+        gated.release("a.png")
+        try await waitUntil("session B starts") { viewModel.state == .recording }
+        let baseB = try XCTUnwrap(viewModel.preparedBaseName)
+        for base in [baseA, baseB] { XCTAssertFalse(FileManager.default.fileExists(atPath: tempDir.appendingPathComponent("\(base).assets/img-01.png").path)) }
+        XCTAssertTrue(viewModel.insertedImages.isEmpty)
+        XCTAssertEqual(viewModel.pendingImageInsertions, 0)
+        viewModel.insertImages(urls: [sources[1]], anchorSeconds: 1, displaySeconds: 1)
+        XCTAssertEqual(viewModel.pendingImageInsertions, 1)
+        gated.release("b.png")
+        await viewModel.awaitPendingImageWork()
+        XCTAssertEqual(viewModel.insertedImages.map(\.fileName), ["img-01.png"])
+        XCTAssertNil(viewModel.imageNote)
+        XCTAssertEqual(try Data(contentsOf: tempDir.appendingPathComponent("\(baseB).assets/img-01.png")), try Data(contentsOf: sources[1]))
+        viewModel.cancel()
+    }
+
+    func testDrainSurvivesCancelAndRestartWhileWaiting() async throws {
+        let gated = GatedFileManager(blocked: ["a.png"])
+        addTeardownBlock { gated.release("a.png") }   // 失败时也不留卡死的线程
+        let (viewModel, sources) = try await startRecordingWithImages(["a.png", "c.png"], imageAssetStore: RecordingImageAssetStore(fileManager: gated))
+        try Data("stale-A".utf8).write(to: sources[0])   // 与 c.png 字节不同：证明 C 的 img-01 不是 A 的遗留
+        viewModel.insertImages(urls: [sources[0]], anchorSeconds: 1, displaySeconds: 1)   // 会话 A：复制卡在闸上
+        viewModel.cancel()
+        viewModel.start()   // 会话 B：卡在排空
+        try await Task.sleep(nanoseconds: 150_000_000)
+        XCTAssertNil(viewModel.preparedBaseName)
+        viewModel.cancel()
+        viewModel.start()   // 会话 C：同秒重开，B 从未插图；链不清空，C 仍须等 A
+        try await Task.sleep(nanoseconds: 300_000_000)
+        XCTAssertTrue(viewModel.preparedBaseName == nil && viewModel.state != .recording, "A 的在途任务未排空时 C 不得 prepareOutput")
+        gated.release("a.png")
+        try await waitUntil("session C starts", timeout: 5) { viewModel.state == .recording }
+        let imageC = try tempDir.appendingPathComponent("\(XCTUnwrap(viewModel.preparedBaseName)).assets/img-01.png")
+        XCTAssertFalse(FileManager.default.fileExists(atPath: imageC.path))
+        viewModel.insertImages(urls: [sources[1]], anchorSeconds: 1, displaySeconds: 1)
+        await viewModel.awaitPendingImageWork()
+        XCTAssertEqual(viewModel.insertedImages.map(\.fileName), ["img-01.png"])
+        XCTAssertNil(viewModel.imageNote)
+        XCTAssertEqual(try Data(contentsOf: imageC), try Data(contentsOf: sources[1]))
+        viewModel.cancel()
+    }
+
     private func makeViewModel(
         resultRecorder: ((String) -> Void)? = nil,
         metadataRecorder: ((String, TranscriptionMetadata) -> Void)? = nil,
@@ -1645,7 +1897,8 @@ final class RecordingTranscriptionViewModelTests: XCTestCase {
         recorderFactory: ((RecordingAudioSource) -> AudioRecorderProtocol)? = nil,
         analyzerFinalPassFactory: (() -> FileTranscribing?)? = nil,
         analyzerAutoFinalPassProvider: (() -> AnalyzerAutoFinalPassContext?)? = nil,
-        outputStore: RecordingTranscriptionOutputStore? = nil
+        outputStore: RecordingTranscriptionOutputStore? = nil,
+        imageAssetStore: RecordingImageAssetStore = RecordingImageAssetStore()
     ) -> RecordingTranscriptionViewModel {
         RecordingTranscriptionViewModel(
             appState: appState,
@@ -1660,7 +1913,8 @@ final class RecordingTranscriptionViewModelTests: XCTestCase {
             diarizationEnabledProvider: { diarizationEnabled },
             // 终稿引擎默认钉死本地：默认工厂会读真实 UserDefaults 的引擎设置，测试绝不依赖
             analyzerFinalPassFactory: analyzerFinalPassFactory ?? { nil },
-            analyzerAutoFinalPassProvider: analyzerAutoFinalPassProvider ?? { nil }
+            analyzerAutoFinalPassProvider: analyzerAutoFinalPassProvider ?? { nil },
+            imageAssetStore: imageAssetStore
         )
     }
 
@@ -1707,6 +1961,33 @@ private final class MockAnalyzerFinalPassTranscribing: FileTranscribing {
         case .failure:
             throw FileTranscriptionError.noRecognizedText
         }
+    }
+}
+
+/// 能回带时间块的极速引擎终稿转写器 mock（runAnalyzerFinalPass 的 TimedFileTranscribing 分流用）。
+private final class MockTimedAnalyzerFinalPassTranscribing: TimedFileTranscribing {
+    private let transcript: TimedTranscript
+    private(set) var transcribeTimedCallCount = 0
+    private(set) var transcribeCallCount = 0
+
+    init(_ transcript: TimedTranscript) {
+        self.transcript = transcript
+    }
+
+    func transcribe(
+        url: URL,
+        progress: @escaping @MainActor (FileTranscriptionProgress) -> Void
+    ) async throws -> String {
+        transcribeCallCount += 1
+        return transcript.text
+    }
+
+    func transcribeTimed(
+        url: URL,
+        progress: @escaping @MainActor (FileTranscriptionProgress) -> Void
+    ) async throws -> TimedTranscript {
+        transcribeTimedCallCount += 1
+        return transcript
     }
 }
 

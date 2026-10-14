@@ -56,6 +56,39 @@ protocol FileTranscribing {
     ) async throws -> String
 }
 
+/// 带时间的终稿块：与前一块之间 afterNewline ? "\n" : ""（首块的 afterNewline 恒 false）。
+struct TimedTranscriptBlock: Equatable {
+    /// 音频相对秒（文件起点 = 0；录音 wav 含暂停接缝静音，与图片锚点同轴）
+    let start: TimeInterval
+    let text: String
+    let afterNewline: Bool
+}
+
+/// 带时间块的终稿。硬不变量：`TimedTranscript.joined(blocks) == text`。
+struct TimedTranscript: Equatable {
+    let text: String
+    let blocks: [TimedTranscriptBlock]
+
+    /// 按分隔符把块拼回整稿（首块不加分隔符）。
+    static func joined(_ blocks: [TimedTranscriptBlock]) -> String {
+        var output = ""
+        for (index, block) in blocks.enumerated() {
+            if index > 0, block.afterNewline { output += "\n" }
+            output += block.text
+        }
+        return output
+    }
+}
+
+/// 能回带时间块的文件转写器（目前只有 SpeechAnalyzer 路径）。
+/// transcribe(url:progress:) 必须与 transcribeTimed(...).text 逐字节相同。
+protocol TimedFileTranscribing: FileTranscribing {
+    func transcribeTimed(
+        url: URL,
+        progress: @escaping @MainActor (FileTranscriptionProgress) -> Void
+    ) async throws -> TimedTranscript
+}
+
 final class FileTranscriptionService: FileTranscribing {
     private let decoder: MediaAudioDecoding
     private let speechRecognizer: SpeechRecognizerProtocol

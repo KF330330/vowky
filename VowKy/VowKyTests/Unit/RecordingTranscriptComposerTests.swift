@@ -142,4 +142,29 @@ final class RecordingTranscriptComposerTests: XCTestCase {
             )
         }
     }
+
+    func test09_joinsInlineBlocks_noSeparatorUnlessAfterImage() {
+        let blocks = [
+            plain(0, "a"),
+            TranscriptTimedBlock(start: 5, text: "b", speakerLabel: nil, startsParagraph: false, joinsInline: true),
+            plain(10, "c"),
+        ]
+        XCTAssertEqual(
+            RecordingTranscriptComposer.compose(blocks: blocks, images: [], textURL: textURL),
+            "ab\nc"
+        )
+
+        let early = image(1, anchor: 3)
+        XCTAssertEqual(
+            RecordingTranscriptComposer.compose(blocks: blocks, images: [early], textURL: textURL),
+            "a\n\n\(markdown(early))\n\nb\nc",
+            "图片后的行内块仍另起段落"
+        )
+
+        let late = image(1, anchor: 7)
+        XCTAssertEqual(
+            RecordingTranscriptComposer.compose(blocks: blocks, images: [late], textURL: textURL),
+            "ab\n\n\(markdown(late))\n\nc"
+        )
+    }
 }

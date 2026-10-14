@@ -505,10 +505,16 @@ struct RecordingTranscriptionView: View {
     /// 转写卡底部「已插入图片」条：张数 + 横向缩略图（带 mm:ss），录音中可点 × 移除。样式对齐 saveAsRow。
     private var insertedImagesRow: some View {
         HStack(spacing: 8) {
-            Label(loc.string("recording.images.count", viewModel.insertedImages.count), systemImage: "photo")
-                .font(.system(size: 12, weight: .semibold))
-                .foregroundColor(TranscriptionTheme.textSecondary)
-                .fixedSize()
+            if !viewModel.insertedImages.isEmpty {
+                Label(loc.string("recording.images.count", viewModel.insertedImages.count), systemImage: "photo")
+                    .font(.system(size: 12, weight: .semibold))
+                    .foregroundColor(TranscriptionTheme.textSecondary)
+                    .fixedSize()
+            }
+            // 有图片批次在后台复制/生成缩略图：小转圈（复制完缩略图与张数一起出现）
+            if viewModel.pendingImageInsertions > 0 {
+                ProgressView().controlSize(.small)
+            }
 
             ScrollView(.horizontal, showsIndicators: false) {
                 HStack(spacing: 8) {
@@ -797,7 +803,7 @@ struct RecordingTranscriptionView: View {
             .frame(minHeight: 128, maxHeight: .infinity)
             .clipShape(RoundedRectangle(cornerRadius: 10))
 
-            if !viewModel.insertedImages.isEmpty {
+            if !viewModel.insertedImages.isEmpty || viewModel.pendingImageInsertions > 0 {
                 insertedImagesRow
             }
 

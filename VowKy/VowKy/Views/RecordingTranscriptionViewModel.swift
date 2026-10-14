@@ -85,6 +85,11 @@ final class RecordingTranscriptionViewModel: ObservableObject {
     /// 会话内已分配的图片序号（移除后不回收，复制失败的不占号）。
     private var imageSequence = 0
     private let imageAssetStore: RecordingImageAssetStore
+    /// 在途的图片批次数（复制 + 缩略图在后台），视图据此显示小进度指示。
+    /// 只属于当前会话：insertImages 加一、同会话任务回落；start()/cancel()/fail() 清零。
+    @Published private(set) var pendingImageInsertions = 0
+    /// 图片复制/缩略图串行链：后台执行，按插入顺序串行（序号与阶段 1 一致）；complete 前必须排空
+    private var imageWorkChain: Task<Void, Never>?
 
     // MARK: 音频来源
 
@@ -494,6 +499,9 @@ final class RecordingTranscriptionViewModel: ObservableObject {
         imageNote = nil
         resumeSeamSeconds = 0
         imageSequence = 0
+        pendingImageInsertions = 0
+        // imageWorkChain 刻意不清空：旧会话（已取消/失败）的在途图片任务留在链上，按会话失效自清理，
+        // 新会话在 startupTask 里先等链尾排空再 prepareOutput（见下）。
         // 终稿引擎快照：按 start 瞬间的设置裁决本次录音（与文件转录任务启动快照口径一致）
         engineFinalPassTranscriber = analyzerFinalPassFactory()
         engineAutoFinalPass = analyzerAutoFinalPassProvider()
@@ -501,6 +509,11 @@ final class RecordingTranscriptionViewModel: ObservableObject {
 
         startupTask = Task { [weak self] in
             guard let self else { return }
+            // 杜绝同秒重开时的 img-NN 抢占：基名精度为秒、只按现存文件避让，同秒重开会复用旧会话刚删掉的同名路径。
+            // 链不清空、跨会话串下去，任意一代新会话（含「等待中又被取消再重开」）都先等链尾排空，再 prepareOutput；
+            // 此刻 activeOperationID 已是新 id、activePreparedOutput 为 nil，旧任务走「会话失效」分支删掉自己的文件。
+            // 排空期间本会话被取消 → startRecordingPipeline 入口的 isActive 守卫直接返回。
+            await self.awaitPendingImageWork()
             await self.startRecordingPipeline(operationID: operationID)
         }
     }
@@ -554,6 +567,8 @@ final class RecordingTranscriptionViewModel: ObservableObject {
         deletePreparedOutput(preparedOutput)
         insertedImages = []
         imageThumbnails = [:]
+        // 在途批次由串行链按 isActive 失效自行清理；不清 imageWorkChain，awaitPendingImageWork 仍能等到收尾
+        pendingImageInsertions = 0
         activePreparedOutput = nil
         preparedBaseName = nil
 
@@ -661,37 +676,70 @@ final class RecordingTranscriptionViewModel: ObservableObject {
 
     /// 核心（测试/Debug 钩子入口，不弹窗）：复制图片进 <基名>.assets/ 并登记锚点。
     /// 时刻参数为 nil 时取当前 WAV 时间轴 / 窗口时钟。单张复制失败只跳过并注记，绝不中断录音。
+    /// 立即返回：复制 + 缩略图在后台执行，多次插入按串行链顺序完成（序号 img-NN 与同步实现一致）；
+    /// 需要结果的调用方（worker 完成前、单测断言前）await awaitPendingImageWork()。
     func insertImages(urls: [URL], anchorSeconds: TimeInterval? = nil, displaySeconds: TimeInterval? = nil) {
-        guard canInsertImages, let directory = currentAssetsDirectoryURL else { return }
+        guard canInsertImages, let operationID = activeOperationID, let directory = currentAssetsDirectoryURL else { return }
         let anchor = anchorSeconds ?? audioTimelineSeconds
         let display = displaySeconds ?? effectiveRecordingSeconds
-
-        let result = imageAssetStore.copy(
-            urls,
-            into: directory,
-            startingSequence: imageSequence + 1,
-            anchorSeconds: anchor,
-            displaySeconds: display
-        )
-        imageSequence += result.anchors.count
-        insertedImages += result.anchors
-        for image in result.anchors {
-            if let thumbnail = RecordingImageThumbnailer.makeThumbnail(
-                url: directory.appendingPathComponent(image.fileName),
-                maxPixel: 96
-            ) {
-                imageThumbnails[image.id] = thumbnail
+        let store = imageAssetStore
+        pendingImageInsertions += 1
+        let previous = imageWorkChain
+        imageWorkChain = Task { [weak self] in                       // 继承 MainActor；await 期间主线程不被占用
+            await previous?.value
+            guard let self else { return }
+            let startingSequence = self.imageSequence + 1
+            let outcome = await Task.detached(priority: .userInitiated) { () -> (anchors: [RecordingImageAnchor], failedCount: Int, thumbnails: [UUID: NSImage]) in
+                let result = store.copy(
+                    urls,
+                    into: directory,
+                    startingSequence: startingSequence,
+                    anchorSeconds: anchor,
+                    displaySeconds: display
+                )
+                var thumbnails: [UUID: NSImage] = [:]
+                for image in result.anchors {
+                    if let thumbnail = RecordingImageThumbnailer.makeThumbnail(
+                        url: directory.appendingPathComponent(image.fileName),
+                        maxPixel: 96
+                    ) {
+                        thumbnails[image.id] = thumbnail
+                    }
+                }
+                return (result.anchors, result.failedCount, thumbnails)
+            }.value
+            guard self.isActive(operationID) else {
+                // 会话已取消/失败/换代：计数器归属旧会话（cancel/fail/start 已清零），这里绝不动当前会话的计数。
+                // 本批文件是孤儿 → 删掉（目录空了一并删）；但若同一目录已被新会话接管（极端：同秒重开录音），文件留给新会话处理。
+                if self.activePreparedOutput?.assetsDirectoryURL != directory {
+                    for image in outcome.anchors { store.remove(image, in: directory) }
+                }
+                return
             }
+            self.pendingImageInsertions = max(0, self.pendingImageInsertions - 1)   // 只有所属会话仍活跃才回落
+            self.imageSequence += outcome.anchors.count
+            self.insertedImages += outcome.anchors
+            self.imageThumbnails.merge(outcome.thumbnails) { _, new in new }
+            if outcome.failedCount > 0 { self.imageNote = L("recording.note.imageCopyFailed", outcome.failedCount) }
+            // 本批全失败且之前的图又都被移除 → 不留空目录
+            if self.insertedImages.isEmpty { store.removeDirectoryIfEmpty(directory) }
         }
-        if result.failedCount > 0 {
-            imageNote = L("recording.note.imageCopyFailed", result.failedCount)
+    }
+
+    /// 等待串行链排空（不看计数器，只看链尾是否还在增长）：worker 在 complete 前调用；单测在断言前调用。
+    /// Task 是 Hashable，可直接比较：等完后链尾未变 → 已排空。
+    func awaitPendingImageWork() async {
+        while let chain = imageWorkChain {
+            await chain.value
+            if imageWorkChain == chain { return }
         }
     }
 
     /// 录音中移除一张已插入的图片（删文件；目录空了一并删）。序号不回收。
+    /// 有批次在途时绝不删目录（否则在途 copy 的 createDirectory 与 copyItem 之间目录被删）。
     func removeInsertedImage(_ anchor: RecordingImageAnchor) {
         guard canInsertImages, let directory = currentAssetsDirectoryURL else { return }
-        imageAssetStore.remove(anchor, in: directory)
+        imageAssetStore.remove(anchor, in: directory, removeDirectoryIfEmpty: pendingImageInsertions == 0)
         insertedImages.removeAll { $0.id == anchor.id }
         imageThumbnails[anchor.id] = nil
     }
@@ -982,13 +1030,19 @@ final class RecordingTranscriptionViewModel: ObservableObject {
 
     // MARK: - 极速引擎终稿替换
 
+    /// 极速引擎终稿产物：text 非空、已 trim；blocks 按 joinsInline（""）/ "\n" 拼回 == text。
+    private struct AnalyzerFinalPassOutcome {
+        let text: String
+        let blocks: [TranscriptTimedBlock]
+    }
+
     /// 录完后的极速引擎（SpeechAnalyzer）终稿后处理：对已落盘 wav 整体转写，
     /// 成功则替换 SenseVoice 终稿（照 runDiarizationPostPass 的后处理模式）。
     /// 任何失败返回 nil → complete 回退 SenseVoice 终稿并注记，绝不丢文稿。
     /// 分离场景恒 SenseVoice：分离开启（含录音中途打开）时直接跳过。
     /// auto 模式：按本地终稿文本路由语言——单语言按该 locale 替换；
     /// 混说/粤语保留本地终稿并注记（本地引擎本就是混说唯一能识别的引擎）；其余 keep 静默保留。
-    private func runAnalyzerFinalPass(audioURL: URL, senseVoiceText: String, operationID: UUID) async -> String? {
+    private func runAnalyzerFinalPass(audioURL: URL, senseVoiceText: String, operationID: UUID) async -> AnalyzerFinalPassOutcome? {
         guard isActive(operationID) else { return nil }
         guard !(diarizer != nil && diarizationEnabledProvider()) else { return nil }
 
@@ -1017,10 +1071,16 @@ final class RecordingTranscriptionViewModel: ObservableObject {
 
         diarizationPhaseText = L("recording.status.analyzerPass")
         do {
+            // 能回带时间块的转写器（生产 SpeechAnalyzerFileTranscriber）→ 图片按块精确定位；
+            // 只实现 FileTranscribing 的（测试 mock）→ 单块（阶段 1 行为）
+            if let timed = transcriber as? TimedFileTranscribing {
+                let transcript = try await timed.transcribeTimed(url: audioURL) { _ in }
+                guard isActive(operationID) else { return nil }
+                return Self.makeAnalyzerOutcome(transcript)
+            }
             let text = try await transcriber.transcribe(url: audioURL) { _ in }
             guard isActive(operationID) else { return nil }
-            let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
-            return trimmed.isEmpty ? nil : trimmed
+            return Self.makeAnalyzerOutcome(TimedTranscript(text: text, blocks: []))
         } catch {
             NSLog("[VowKy][Recording] 极速引擎终稿失败，回退本地引擎终稿: \(error.localizedDescription)")
             if isActive(operationID) {
@@ -1028,6 +1088,32 @@ final class RecordingTranscriptionViewModel: ObservableObject {
             }
             return nil
         }
+    }
+
+    /// 时间块 → 合成器块；空文本 → nil；blocks 为空或拼回 != text → 单块退化（阶段 1 行为）。
+    private static func makeAnalyzerOutcome(_ transcript: TimedTranscript) -> AnalyzerFinalPassOutcome? {
+        let text = transcript.text.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !text.isEmpty else { return nil }
+        if !transcript.blocks.isEmpty, TimedTranscript.joined(transcript.blocks) == text {
+            let blocks = transcript.blocks.map {
+                TranscriptTimedBlock(
+                    start: $0.start,
+                    text: $0.text,
+                    speakerLabel: nil,
+                    startsParagraph: false,
+                    joinsInline: !$0.afterNewline
+                )
+            }
+            NSLog("[VowKy][Recording] 极速引擎终稿 %d 块", blocks.count)
+            return AnalyzerFinalPassOutcome(text: text, blocks: blocks)
+        }
+        if !transcript.blocks.isEmpty {
+            NSLog("[VowKy][Recording] 极速引擎时间块与文本不一致，退化为单块")
+        }
+        return AnalyzerFinalPassOutcome(
+            text: text,
+            blocks: [.init(start: 0, text: text, speakerLabel: nil, startsParagraph: false)]
+        )
     }
 
     // MARK: - 字幕浮窗
@@ -1191,18 +1277,20 @@ final class RecordingTranscriptionViewModel: ObservableObject {
                     )
                     // 极速引擎终稿替换（引擎快照为 SpeechAnalyzer 且无分离产出时）。
                     // wav 已由 engine.run 的 defer finalize，可整体转写。
-                    var analyzerText: String?
+                    var analyzerPass: AnalyzerFinalPassOutcome?
                     if diarized == nil {
-                        analyzerText = await self?.runAnalyzerFinalPass(
+                        analyzerPass = await self?.runAnalyzerFinalPass(
                             audioURL: preparedOutput.audioURL,
                             senseVoiceText: result.finalText,
                             operationID: operationID
                         )
                     }
+                    // 后台图片复制排空后再合成 .md / 改名搬 .assets（保证含全部已选图片、搬目录时无在途写入）
+                    await self?.awaitPendingImageWork()
                     await self?.complete(
                         result: result,
                         diarized: diarized,
-                        analyzerText: analyzerText,
+                        analyzerPass: analyzerPass,
                         operationID: operationID
                     )
                 } catch is CancellationError {
@@ -1257,7 +1345,7 @@ final class RecordingTranscriptionViewModel: ObservableObject {
     private func complete(
         result: RecordingTranscriptionResult,
         diarized: DiarizedTranscript? = nil,
-        analyzerText: String? = nil,
+        analyzerPass: AnalyzerFinalPassOutcome? = nil,
         operationID: UUID
     ) {
         guard isActive(operationID), var preparedOutput = activePreparedOutput else { return }
@@ -1282,19 +1370,17 @@ final class RecordingTranscriptionViewModel: ObservableObject {
         // （AnchoredParagraphSplitter/字幕/双语对照均不容说话人前缀——这里是唯一分流闸门）。
         // 分离成功时窗口/翻译用同源 displaySegments（与落盘 .md 同一批识别结果），
         // 不再用整段长解码的 result.finalText——两者可能质量悬殊（2026-08-02 P0）。
-        // 终稿优先级：labeled（分离） > analyzerText（极速引擎替换） > SenseVoice plain。
-        let plainText = analyzerText?.isEmpty == false
-            ? analyzerText!
-            : result.finalText.trimmingCharacters(in: .whitespacesAndNewlines)
+        // 终稿优先级：labeled（分离） > analyzerPass（极速引擎替换，text 恒非空） > SenseVoice plain。
+        let plainText = analyzerPass?.text ?? result.finalText.trimmingCharacters(in: .whitespacesAndNewlines)
         let labeled = diarized?.labeledText.trimmingCharacters(in: .whitespacesAndNewlines)
         let finalText = (labeled?.isEmpty == false) ? labeled! : plainText
 
-        // 终稿带时间块（与 finalText 同优先级）：分离 > 极速引擎整稿（阶段 1 降级为单块）> SenseVoice 分块
+        // 终稿带时间块（与 finalText 同优先级）：分离 > 极速引擎时间块（不一致/无时间 → 单块）> SenseVoice 分块
         let timedBlocks: [TranscriptTimedBlock]
         if labeled?.isEmpty == false, let diarized {
             timedBlocks = diarized.timedBlocks
-        } else if let analyzerText, !analyzerText.isEmpty {
-            timedBlocks = [.init(start: 0, text: analyzerText, speakerLabel: nil, startsParagraph: false)]
+        } else if let analyzerPass {
+            timedBlocks = analyzerPass.blocks
         } else {
             timedBlocks = result.finalSegments
         }
@@ -1340,7 +1426,7 @@ final class RecordingTranscriptionViewModel: ObservableObject {
                 "char_count": finalText.count,
                 "diar": (diarizer != nil && diarizationEnabledProvider()) ? 1 : 0,
                 "speakers": lastDiarizationSpeakerCount,
-                "engine": analyzerText?.isEmpty == false ? "sa" : "sv",
+                "engine": analyzerPass != nil ? "sa" : "sv",
                 "src": activeAudioSource.rawValue,
             ]
             if diarizationNote != nil {
@@ -1445,6 +1531,8 @@ final class RecordingTranscriptionViewModel: ObservableObject {
         }
         state = .failed(message)
         statusMessage = nil
+        // 在途批次由串行链按 isActive 失效自行清理（按孤儿删除）；不清 imageWorkChain
+        pendingImageInsertions = 0
         AnalyticsService.shared.track("rec_transcribe_fail")
         clearActiveOperation(operationID: operationID)
     }

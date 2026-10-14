@@ -33,7 +33,7 @@ enum SpeechAnalyzerTranscriptionError: LocalizedError {
 /// 结构性差异:SenseVoice 是 30s 切块逐段 IPC 识别;本引擎是连续单流喂给系统分析器
 /// (因此 SenseVoice 的分块边界重复字怪癖不会出现),推理在系统服务进程,app 侧内存≈0。
 @available(macOS 26.0, *)
-final class SpeechAnalyzerFileTranscriber: FileTranscribing {
+final class SpeechAnalyzerFileTranscriber: TimedFileTranscribing {
 
     /// 每次解码窗口时长。窗口只是解码手段,分析器看到的是连续流;
     /// 60s@16k Float32 ≈ 3.8MB,靠 AsyncSequence 拉式背压保持恒定内存。
@@ -58,6 +58,14 @@ final class SpeechAnalyzerFileTranscriber: FileTranscribing {
         url: URL,
         progress: @escaping @MainActor (FileTranscriptionProgress) -> Void
     ) async throws -> String {
+        try await transcribeTimed(url: url, progress: progress).text
+    }
+
+    /// 与 transcribe 同一条转写流程；额外回带 run 级时间合并出的时间块（录音终稿与图片合成用）。
+    func transcribeTimed(
+        url: URL,
+        progress: @escaping @MainActor (FileTranscriptionProgress) -> Void
+    ) async throws -> TimedTranscript {
         try Task.checkCancellation()
         await progress(FileTranscriptionProgress(
             phase: .reading, progress: 0, currentSegment: 0, totalSegments: 0, partialText: ""
@@ -101,10 +109,24 @@ final class SpeechAnalyzerFileTranscriber: FileTranscribing {
             var pieces: [SpeechAnalyzerTextCleaner.TimedText] = []
             for try await result in transcriber.results where result.isFinal {
                 let range = result.range
+                // run 级时间（中文逐字、英文逐词）：块边界取自这里；runs 是全文划分，
+                // 按序累加的标量偏移与 text.unicodeScalars 对齐
+                var runs: [SpeechAnalyzerTextCleaner.TimedRun] = []
+                var offset = 0
+                for run in result.text.runs {
+                    let length = String(result.text[run.range].characters).unicodeScalars.count
+                    if let time = run.audioTimeRange, time.start.seconds.isFinite, time.end.seconds.isFinite {
+                        runs.append(.init(scalarOffset: offset, scalarLength: length, start: time.start.seconds, end: time.end.seconds))
+                    } else {
+                        runs.append(.init(scalarOffset: offset, scalarLength: length, start: nil, end: nil))
+                    }
+                    offset += length
+                }
                 pieces.append(SpeechAnalyzerTextCleaner.TimedText(
                     text: String(result.text.characters),
                     start: range.start.seconds.isFinite ? range.start.seconds : 0,
-                    end: range.end.seconds.isFinite ? range.end.seconds : 0
+                    end: range.end.seconds.isFinite ? range.end.seconds : 0,
+                    runs: runs
                 ))
             }
             return pieces
@@ -181,19 +203,17 @@ final class SpeechAnalyzerFileTranscriber: FileTranscribing {
             throw SpeechAnalyzerTranscriptionError.analysisFailed(error.localizedDescription)
         }
 
-        // 3) 怪癖清理 + 间隙分段
-        let assembled = SpeechAnalyzerTextCleaner.assembleParagraphs(pieces)
-        let result = SpeechAnalyzerTextCleaner.clean(assembled)
-            .trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !result.isEmpty else {
+        // 3) 怪癖清理 + 间隙分段（文本与改动前逐字节相同）+ 从终稿切片出时间块
+        let transcript = SpeechAnalyzerTextCleaner.assembleTimedTranscript(pieces)
+        guard !transcript.text.isEmpty else {
             throw FileTranscriptionError.noRecognizedText
         }
         await progress(FileTranscriptionProgress(
             phase: .finishing, progress: 1,
             currentSegment: 1, totalSegments: 1,
-            partialText: result
+            partialText: transcript.text
         ))
-        return result
+        return transcript
     }
 
 }
