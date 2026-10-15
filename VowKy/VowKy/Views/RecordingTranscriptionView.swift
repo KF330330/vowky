@@ -1,6 +1,7 @@
 import AppKit
 import Combine
 import SwiftUI
+import UniformTypeIdentifiers
 
 // MARK: - Recording Transcription Window Controller
 
@@ -12,6 +13,8 @@ final class RecordingTranscriptionWindowController {
     private var viewModel: RecordingTranscriptionViewModel?
     /// willClose 观察者 token：窗口关闭时移除，避免每次开→关累积一个僵尸注册
     private var closeObserver: NSObjectProtocol?
+    /// 窗口委托（NSWindow.delegate 是弱引用，由控制器持有）：提供不注册拖放类型的 field editor
+    private let windowDelegate = RecordingWindowDelegate()
 
     /// 供 AppDelegate.applicationShouldTerminate 检查/驱动当前的录音流程。
     var activeViewModel: RecordingTranscriptionViewModel? { viewModel }
@@ -61,6 +64,8 @@ final class RecordingTranscriptionWindowController {
         )
         window.titlebarAppearsTransparent = true
         window.isMovableByWindowBackground = true
+        // 给文件名框提供不注册拖放类型的 field editor：编辑态下落在文件名框上的图片拖放也穿透到内容区 .onDrop
+        window.delegate = windowDelegate
         window.center()
         window.makeKeyAndOrderFront(nil)
         NSApp.activate(ignoringOtherApps: true)
@@ -92,6 +97,32 @@ final class RecordingTranscriptionWindowController {
     }
 }
 
+/// 整个录音窗口是图片拖放落点。只在录音中/暂停中接受（validateDrop），其他状态系统显示禁止光标、不高亮。
+/// performDrop 同步从拖拽剪贴板读文件 URL（不用 NSItemProvider 异步解析）：松手即入链，stop() 必等到这一批。
+private struct RecordingImageDropDelegate: DropDelegate {
+    let viewModel: RecordingTranscriptionViewModel
+    @Binding var isTargeted: Bool
+
+    func validateDrop(info: DropInfo) -> Bool {
+        viewModel.canInsertImages && info.hasItemsConforming(to: [.fileURL])
+    }
+
+    func dropEntered(info: DropInfo) { isTargeted = true }
+
+    func dropExited(info: DropInfo) { isTargeted = false }
+
+    func dropUpdated(info: DropInfo) -> DropProposal? { DropProposal(operation: .copy) }
+
+    func performDrop(info: DropInfo) -> Bool {
+        isTargeted = false   // 成功落下后系统不再回调 dropExited，这里自己收尾
+        let objects = NSPasteboard(name: .drag).readObjects(
+            forClasses: [NSURL.self],
+            options: [.urlReadingFileURLsOnly: true]
+        ) as? [NSURL] ?? []
+        return viewModel.handleImageDrop(urls: objects.map { $0 as URL })
+    }
+}
+
 // MARK: - View
 
 struct RecordingTranscriptionView: View {
@@ -100,6 +131,8 @@ struct RecordingTranscriptionView: View {
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     /// 文件名输入框是否聚焦：聚焦时把 Esc 从「取消录音」上摘掉，只用来失焦。
     @FocusState private var isFileNameFocused: Bool
+    /// 图片拖拽悬停在窗口上（且本次拖放可接受）：显示虚线高亮遮罩。
+    @State private var isImageDropTargeted = false
 
     var body: some View {
         ZStack {
@@ -123,11 +156,20 @@ struct RecordingTranscriptionView: View {
                 )
             )
 
+            if isImageDropTargeted {
+                imageDropOverlay
+            }
+
             if viewModel.isFinalizingForQuit {
                 finalizingForQuitOverlay
             }
         }
         .background(translationHost)
+        // 挂在最外层 ZStack：高亮遮罩是其子视图，悬停在遮罩上仍属同一落点，不会抖动
+        .onDrop(
+            of: [.fileURL],
+            delegate: RecordingImageDropDelegate(viewModel: viewModel, isTargeted: $isImageDropTargeted)
+        )
     }
 
     /// Apple 翻译引擎的 session 宿主（不可见）。LLM 引擎或翻译关闭时为空。
@@ -310,6 +352,38 @@ struct RecordingTranscriptionView: View {
                     .fill(Color.black.opacity(0.55))
             )
         }
+        .transition(.opacity)
+    }
+
+    /// 图片拖拽悬停高亮：虚线落区 + 居中提示。配色与文件转写页落区一致；不拦截点击/拖放命中。
+    private var imageDropOverlay: some View {
+        ZStack {
+            RoundedRectangle(cornerRadius: 16)
+                .fill(TranscriptionTheme.accentBright.opacity(0.16))
+                .overlay(
+                    RoundedRectangle(cornerRadius: 16)
+                        .stroke(
+                            TranscriptionTheme.accentMain,
+                            style: StrokeStyle(lineWidth: 2, dash: [8, 5])
+                        )
+                )
+                .padding(6)
+            VStack(spacing: 10) {
+                Image(systemName: "photo.badge.plus")
+                    .font(.system(size: 34))
+                    .foregroundColor(TranscriptionTheme.accentDark)
+                Text(loc.string("recording.images.dropHint"))
+                    .font(.system(size: 13, weight: .semibold))
+                    .foregroundColor(TranscriptionTheme.textSecondary)
+                    .padding(.horizontal, 14)
+                    .padding(.vertical, 7)
+                    .background(
+                        RoundedRectangle(cornerRadius: 10)
+                            .fill(TranscriptionTheme.cardBackground)
+                    )
+            }
+        }
+        .allowsHitTesting(false)
         .transition(.opacity)
     }
 
@@ -800,6 +874,9 @@ struct RecordingTranscriptionView: View {
                     .padding(8)
                     .scrollContentBackground(.hidden)
                     .background(Color.clear)
+                    // 录音/暂停中禁编辑：可编辑的 NSTextView 会注册文件拖放类型并截获图片拖放，
+                    // 禁编辑后注册清零、拖放落回窗口 .onDrop。本编辑器 setter 为空本就只读展示，完成后恢复可选中复制。
+                    .disabled(viewModel.canInsertImages)
                 }
             }
             .frame(minHeight: 128, maxHeight: .infinity)

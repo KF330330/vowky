@@ -147,6 +147,28 @@ final class RecordingImageAssetStoreTests: XCTestCase {
         let plain = try XCTUnwrap(RecordingImageThumbnailer.makeThumbnail(url: pngURL, maxPixel: 96))
         XCTAssertGreaterThan(plain.size.width, plain.size.height, "\(plain.size)")
     }
+
+    func testPartitionSupportedImagesByExtension() throws {
+        let supportedNames = ["a.png", "B.PNG", "c.jpg", "d.jpeg", "e.gif", "f.webp"]
+        let supported = try supportedNames.map { try makeSource($0) }
+        let unsupportedFiles = try ["g.txt", "h.heic", "i.pdf", "无扩展名"].map { try makeSource($0) }
+        // 目录名故意带图片扩展名：必须靠「是目录」判不支持，而不是靠扩展名
+        let directory = sourceDir.appendingPathComponent("相册.png")
+        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+
+        // 支持与不支持交错传入，验证保持原顺序
+        let input = [
+            supported[0], unsupportedFiles[0], supported[1], supported[2], unsupportedFiles[1],
+            supported[3], directory, supported[4], unsupportedFiles[2], supported[5], unsupportedFiles[3]
+        ]
+        let result = RecordingImageAssetStore.partitionSupportedImages(input)
+
+        XCTAssertEqual(result.supported, supported)
+        XCTAssertEqual(result.supported.map(\.lastPathComponent), supportedNames)
+        XCTAssertEqual(result.unsupportedCount, 5)
+        XCTAssertTrue(RecordingImageAssetStore.partitionSupportedImages([]).supported.isEmpty)
+        XCTAssertEqual(RecordingImageAssetStore.partitionSupportedImages([]).unsupportedCount, 0)
+    }
 }
 
 /// copyItem 按源文件名卡在信号量上直到 release：精确控制跨会话图片批次的完成顺序（RecordingTranscriptionViewModelTests 用）。

@@ -627,6 +627,8 @@
 "recording.images.pickerTitle" = "选择要插入的图片";
 "recording.images.count" = "%lld 张图片";
 "recording.images.remove" = "移除这张图片";
-"recording.images.help" = "图片会插在你点击时正在说的那段之后，保存在同名 .assets 文件夹";
+"recording.images.help" = "图片会插在你点击时正在说的那段之后，保存在同名 .assets 文件夹；也可直接把图片拖进这个窗口";
 "recording.note.imageCopyFailed" = "%lld 张图片复制失败，未插入";
 "recording.note.imageEmbedPartial" = "%lld 张图片未能内嵌到文稿，仍链接到录音文件夹里的原图";
+"recording.images.dropHint" = "松开即可插入图片";
+"recording.note.imageDropUnsupported" = "%lld 个文件不是支持的图片格式（PNG/JPEG/GIF/WebP），已跳过";

@@ -627,6 +627,8 @@
 "recording.images.pickerTitle" = "Choose images to insert";
 "recording.images.count" = "%lld images";
 "recording.images.remove" = "Remove this image";
-"recording.images.help" = "Images go into the transcript right after the passage being spoken when you click, saved in a matching .assets folder";
+"recording.images.help" = "Images go into the transcript right after the passage being spoken when you click, saved in a matching .assets folder. You can also drag images straight into this window";
 "recording.note.imageCopyFailed" = "%lld image(s) could not be copied and were skipped";
 "recording.note.imageEmbedPartial" = "%lld image(s) could not be embedded and still link to the originals in the recording folder";
+"recording.images.dropHint" = "Drop to insert images";
+"recording.note.imageDropUnsupported" = "%lld file(s) skipped: not a supported image (PNG/JPEG/GIF/WebP)";

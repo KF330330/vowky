@@ -162,6 +162,30 @@ enum RecordingTranscriptComposer {
 struct RecordingImageAssetStore {
     static let allowedContentTypes: [UTType] = [.png, .jpeg, .gif, .webP]
 
+    /// 不经 NSOpenPanel 的入口（拖放、将来的粘贴）用：按扩展名对应的 UTType 是否 conforms 到 allowedContentTypes 之一分拣。
+    /// 只看扩展名不读内容（与 copy 的命名口径一致）；目录、无扩展名、未知扩展名一律算不支持。保持原顺序。
+    static func partitionSupportedImages(_ urls: [URL]) -> (supported: [URL], unsupportedCount: Int) {
+        var supported: [URL] = []
+        var unsupportedCount = 0
+        for url in urls {
+            if isSupportedImageFile(url) {
+                supported.append(url)
+            } else {
+                unsupportedCount += 1
+            }
+        }
+        return (supported, unsupportedCount)
+    }
+
+    private static func isSupportedImageFile(_ url: URL) -> Bool {
+        if url.hasDirectoryPath || (try? url.resourceValues(forKeys: [.isDirectoryKey]))?.isDirectory == true {
+            return false
+        }
+        let pathExtension = url.pathExtension
+        guard !pathExtension.isEmpty, let type = UTType(filenameExtension: pathExtension) else { return false }
+        return allowedContentTypes.contains { type.conforms(to: $0) }
+    }
+
     /// xxx.md → 同目录 xxx.assets/
     static func assetsDirectoryURL(for textURL: URL) -> URL {
         let baseName = textURL.deletingPathExtension().lastPathComponent

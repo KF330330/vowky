@@ -755,6 +755,23 @@ final class RecordingTranscriptionViewModel: ObservableObject {
         }
     }
 
+    /// 拖放入口（视图 DropDelegate.performDrop 同步调用，urls 已从拖拽剪贴板读出）：
+    /// 分拣 → 不支持的张数写 imageNote（recording.note.imageDropUnsupported）→ 支持的当场走 insertImages(urls:)（锚点 = 此刻 WAV 时间轴）。
+    /// 同步入链是设计要点：之后 stop() 的 worker 必等到这一批，不会出现「松手已接受、完成时被丢弃」。
+    /// 返回 false = 不接受本次拖放（非录音/暂停态，或 urls 为空），系统把拖拽滑回；全部不支持 → 只注记、不建目录，仍返回 true。
+    @discardableResult
+    func handleImageDrop(urls: [URL]) -> Bool {
+        guard canInsertImages, !urls.isEmpty else { return false }
+        let (supported, unsupportedCount) = RecordingImageAssetStore.partitionSupportedImages(urls)
+        if unsupportedCount > 0 {
+            imageNote = L("recording.note.imageDropUnsupported", unsupportedCount)
+        }
+        if !supported.isEmpty {
+            insertImages(urls: supported)
+        }
+        return true
+    }
+
     /// 等待串行链排空（不看计数器，只看链尾是否还在增长）：worker 在 complete 前调用；单测在断言前调用。
     /// Task 是 Hashable，可直接比较：等完后链尾未变 → 已排空。
     func awaitPendingImageWork() async {
