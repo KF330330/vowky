@@ -98,6 +98,46 @@ enum RecordingTranscriptComposer {
         return "![\(alt)](\(path))"
     }
 
+    /// 引用标签 = 文件名去扩展名（img-01）
+    static func referenceLabel(for image: RecordingImageAnchor) -> String {
+        (image.fileName as NSString).deletingPathExtension
+    }
+
+    /// 把阶段 2 的相对链接改写为引用式 data URI；没有 URI 的张改为绝对路径链接；文末追加定义块。
+    /// 纯字符串操作：对每张图用 imageMarkdown(image, textURL:) 得到相对形式，整体 replacingOccurrences。
+    /// 定义块 = "\n\n" + "[img-NN]: data:…" 逐行（按 sequence 升序）；无图 → 原样返回。
+    static func embedReferences(
+        into markdown: String, images: [RecordingImageAnchor], textURL: URL, dataURIs: [UUID: String]
+    ) -> String {
+        guard !images.isEmpty else { return markdown }
+        var body = markdown
+        var definitions: [String] = []
+        for image in images.sorted(by: { $0.sequence < $1.sequence }) {
+            let relative = imageMarkdown(image, textURL: textURL)
+            // "![alt](path)"：alt 已去掉 [ ] ( )，首个 "](" 即 alt 与路径的分界
+            guard let boundary = relative.range(of: "](") else { continue }
+            let altPart = relative[..<boundary.lowerBound]          // "![alt"
+            let replacement: String
+            if let uri = dataURIs[image.id] {
+                let label = referenceLabel(for: image)
+                replacement = "\(altPart)][\(label)]"
+                definitions.append("[\(label)]: \(uri)")
+            } else {
+                replacement = "\(altPart)](\(absoluteImageLinkPath(image, textURL: textURL)))"
+            }
+            body = body.replacingOccurrences(of: relative, with: replacement)
+        }
+        guard !definitions.isEmpty else { return body }
+        return body + "\n\n" + definitions.joined(separator: "\n")
+    }
+
+    /// 绝对路径链接目标："/Users/…/<基名>.assets/img-01.jpg" 经 percentEncodedLinkPath（% # ? ( ) 空格）
+    static func absoluteImageLinkPath(_ image: RecordingImageAnchor, textURL: URL) -> String {
+        let fileURL = RecordingImageAssetStore.assetsDirectoryURL(for: textURL)
+            .appendingPathComponent(image.fileName)
+        return percentEncodedLinkPath(fileURL.path)
+    }
+
     private static func sanitizedAltText(_ raw: String) -> String {
         let removed = CharacterSet(charactersIn: "[]()").union(.newlines)
         return String(String.UnicodeScalarView(raw.unicodeScalars.filter { !removed.contains($0) }))

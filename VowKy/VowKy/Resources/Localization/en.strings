@@ -629,3 +629,4 @@
 "recording.images.remove" = "Remove this image";
 "recording.images.help" = "Images go into the transcript right after the passage being spoken when you click, saved in a matching .assets folder";
 "recording.note.imageCopyFailed" = "%lld image(s) could not be copied and were skipped";
+"recording.note.imageEmbedPartial" = "%lld image(s) could not be embedded and still link to the originals in the recording folder";

@@ -4,6 +4,12 @@ import SwiftUI
 
 // MARK: - View Model
 
+/// UserDefaults 键：录音插图（隐藏开关，无 UI）
+enum RecordingImageDefaults {
+    /// 完成后把图片内嵌进 .md（Bool，缺省 true）
+    static let embed = "recording.images.embed"
+}
+
 struct RecordingWaveformBand: Equatable {
     let positive: Float
     let negative: Float
@@ -90,6 +96,14 @@ final class RecordingTranscriptionViewModel: ObservableObject {
     @Published private(set) var pendingImageInsertions = 0
     /// 图片复制/缩略图串行链：后台执行，按插入顺序串行（序号与阶段 1 一致）；complete 前必须排空
     private var imageWorkChain: Task<Void, Never>?
+    /// 完成后后台把图片内嵌进 .md（两段写盘第二段）进行中：视图图片行显示小转圈。
+    @Published private(set) var isEmbeddingImages = false
+    /// 是否内嵌图片（complete 时读取）。默认闭包恒 false（DI 红线），生产在窗口控制器显式注入。
+    private let embedImagesProvider: () -> Bool
+    /// 整批编码（后台调用，纯函数 + 读文件）；测试注入门控版。
+    private let imageEmbedBatch: ([URL], [String], Int) -> RecordingImageEmbedder.BatchResult
+    /// 最近一次内嵌任务（只写它那一场的 .md，持有自己的快照）。
+    private var imageEmbeddingTask: Task<Void, Never>?
 
     // MARK: 音频来源
 
@@ -232,10 +246,18 @@ final class RecordingTranscriptionViewModel: ObservableObject {
         diarizationEnabledProvider: (() -> Bool)? = nil,
         analyzerFinalPassFactory: (() -> FileTranscribing?)? = nil,
         analyzerAutoFinalPassProvider: (() -> AnalyzerAutoFinalPassContext?)? = nil,
+        embedImagesProvider: (() -> Bool)? = nil,
+        imageEmbedBatch: (([URL], [String], Int) -> RecordingImageEmbedder.BatchResult)? = nil,
         imageAssetStore: RecordingImageAssetStore = RecordingImageAssetStore()
     ) {
         self.appState = appState
         self.imageAssetStore = imageAssetStore
+        // DI 红线：默认惰性恒 false（= 阶段 2 相对链接行为），绝不内嵌读真实 UserDefaults 的默认——
+        // 测试会随用户偏好漂移；生产端显式注入 liveEmbedImagesProvider()。
+        self.embedImagesProvider = embedImagesProvider ?? { false }
+        self.imageEmbedBatch = imageEmbedBatch ?? {
+            RecordingImageEmbedder.embedBatch(fileURLs: $0, labels: $1, baseTextBytes: $2)
+        }
         let micRecorder = audioRecorder ?? appState.audioRecorder
         self.audioRecorder = micRecorder
         if let recorderFactory {
@@ -318,6 +340,11 @@ final class RecordingTranscriptionViewModel: ObservableObject {
             #endif
             return nil
         }
+    }
+
+    /// 生产用「图片内嵌」开关：UserDefaults recording.images.embed，缺省 true（隐藏开关，无 UI）。
+    static func liveEmbedImagesProvider() -> () -> Bool {
+        { UserDefaults.standard.object(forKey: RecordingImageDefaults.embed) as? Bool ?? true }
     }
 
     /// 为录音转录结果构造历史元数据（标题=录音文件名，路径=落盘的 .md 与 .wav）。
@@ -497,6 +524,8 @@ final class RecordingTranscriptionViewModel: ObservableObject {
         insertedImages = []
         imageThumbnails = [:]
         imageNote = nil
+        // 上一场的内嵌若还在跑，小转圈不带进新一场（它收尾时再置 false 也无害）
+        isEmbeddingImages = false
         resumeSeamSeconds = 0
         imageSequence = 0
         pendingImageInsertions = 0
@@ -1473,6 +1502,11 @@ final class RecordingTranscriptionViewModel: ObservableObject {
                     statusMessage = L("recording.micZero.manualRestartWarning")
                 }
             }
+
+            // 两段写盘：相对链接版 .md 已落盘（文字不丢），此刻再后台把图片内嵌进 .md 并原子改写
+            if embedImagesProvider(), !insertedImages.isEmpty, let output {
+                scheduleImageEmbedding(output: output, images: insertedImages, markdown: markdown)
+            }
         } catch {
             // 保存失败绝不重启：窗口、失败提示与已落盘音频都要留给用户
             restartAfterSuccessfulSave = false
@@ -1480,6 +1514,71 @@ final class RecordingTranscriptionViewModel: ObservableObject {
         }
 
         clearActiveOperation(operationID: operationID)
+    }
+
+    /// 两段写盘第二段：后台编码 → 原子改写 .md 为引用式 data URI；失败/超预算的张改绝对路径并注记。
+    /// 改写不依赖 VM 存活（用户关窗口 VM 即释放，文稿仍须写完）：只有转圈与注记两处弱引用 self。
+    private func scheduleImageEmbedding(output: RecordingTranscriptionOutput, images: [RecordingImageAnchor], markdown: String) {
+        isEmbeddingImages = true
+        let textURL = output.textURL
+        let directory = output.assetsDirectoryURL
+        let fileURLs = images.map { directory.appendingPathComponent($0.fileName) }
+        let labels = images.map(RecordingTranscriptComposer.referenceLabel(for:))
+        let baseBytes = markdown.utf8.count
+        let embedBatch = imageEmbedBatch
+        let store = outputStore                                       // 值类型快照，不经 self
+        imageEmbeddingTask = Task { [weak self] in                   // 继承 MainActor；编码在 detached 里
+            defer { self?.isEmbeddingImages = false }
+            let started = Date()
+            let result = await Task.detached(priority: .userInitiated) { embedBatch(fileURLs, labels, baseBytes) }.value
+            guard RecordingTranscriptionViewModel.rewriteTranscriptWithEmbeddedImages(
+                result: result, images: images, markdown: markdown, textURL: textURL, store: store
+            ) else { return }
+            let missing = result.overBudget.count + result.failed.count
+            // 注记只给仍在显示这一场产物的窗口：新一场已经 start() 后不把上一场的注记带进去
+            if missing > 0, self?.output?.textURL == textURL {
+                self?.imageNote = L("recording.note.imageEmbedPartial", missing)
+            }
+            NSLog(
+                "[VowKy][RecordingImages] 内嵌 %ld/%ld 张（长边 %ld px），耗时 %ld ms",
+                result.dataURIs.count, images.count, result.maxPixelUsed,
+                Int(Date().timeIntervalSince(started) * 1000)
+            )
+        }
+    }
+
+    /// 第二段改写本体（不触及任何 VM 实例状态）。磁盘内容必须逐字节等于完成瞬间写出的相对链接版才改写：
+    /// 用户已打开 .md 改过正文、或已挪走/删掉 → 跳过（绝不覆盖用户修改，挪走的是相对链接版，已接受）。返回是否已改写。
+    private static func rewriteTranscriptWithEmbeddedImages(
+        result: RecordingImageEmbedder.BatchResult,
+        images: [RecordingImageAnchor],
+        markdown: String,
+        textURL: URL,
+        store: RecordingTranscriptionOutputStore
+    ) -> Bool {
+        guard let current = try? Data(contentsOf: textURL), current == Data(markdown.utf8) else {
+            NSLog("[VowKy][RecordingImages] 文稿已被外部修改或挪走，跳过内嵌改写")
+            return false
+        }
+        var uris: [UUID: String] = [:]
+        for (index, uri) in result.dataURIs where images.indices.contains(index) {
+            uris[images[index].id] = uri
+        }
+        let rewritten = RecordingTranscriptComposer.embedReferences(
+            into: markdown, images: images, textURL: textURL, dataURIs: uris
+        )
+        do {
+            try store.writeTranscript(rewritten, to: textURL)
+        } catch {
+            NSLog("[VowKy][RecordingImages] 内嵌改写失败，保留相对链接版: \(error.localizedDescription)")
+            return false
+        }
+        return true
+    }
+
+    /// 单测/验收等待第二段完成
+    func awaitImageEmbedding() async {
+        await imageEmbeddingTask?.value
     }
 
     /// `activePreparedOutput` 在 `clearActiveOperation` 中会被清空；用 `output` 重建一个供完成后的双语落盘使用。

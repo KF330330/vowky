@@ -167,4 +167,33 @@ final class RecordingTranscriptComposerTests: XCTestCase {
             "ab\n\n\(markdown(late))\n\nc"
         )
     }
+
+    func test10_embedReferences_referenceDataURIsAndAbsoluteFallback() {
+        let url = URL(fileURLWithPath: "/tmp/vowky composer/周会 A.md")
+        let first = image(1, anchor: 3, name: "a.png")
+        let second = image(2, anchor: 3, name: "b.png")
+        let relative = "甲\n\n\(RecordingTranscriptComposer.imageMarkdown(first, textURL: url))"
+            + "\n\n\(RecordingTranscriptComposer.imageMarkdown(second, textURL: url))"
+        XCTAssertEqual(relative, "甲\n\n![00:03 a.png](周会%20A.assets/img-01.png)\n\n![00:03 b.png](周会%20A.assets/img-02.png)")
+
+        XCTAssertEqual(
+            RecordingTranscriptComposer.embedReferences(
+                into: relative, images: [second, first], textURL: url,
+                dataURIs: [first.id: "data:image/png;base64,QUJD"]
+            ),
+            "甲\n\n![00:03 a.png][img-01]\n\n![00:03 b.png](/tmp/vowky%20composer/周会%20A.assets/img-02.png)"
+                + "\n\n[img-01]: data:image/png;base64,QUJD"
+        )
+        XCTAssertEqual(
+            RecordingTranscriptComposer.absoluteImageLinkPath(second, textURL: url),
+            "/tmp/vowky%20composer/周会%20A.assets/img-02.png"
+        )
+
+        // 无图且无 URI → 原样
+        XCTAssertEqual(
+            RecordingTranscriptComposer.embedReferences(into: "整稿", images: [], textURL: url, dataURIs: [:]),
+            "整稿"
+        )
+        XCTAssertEqual(RecordingTranscriptComposer.referenceLabel(for: first), "img-01")
+    }
 }

@@ -40,7 +40,9 @@ final class RecordingTranscriptionWindowController {
             },
             diarizer: SubprocessSpeakerDiarizer(numSpeakers: { DiarizationConfigStore.recordingSpeakerCount() }),
             // 全自动终稿路由（按本地终稿文本判语言；macOS 26+ 自动生效，分离开启/旧系统为 nil）
-            analyzerAutoFinalPassProvider: RecordingTranscriptionViewModel.liveAnalyzerAutoFinalPassProvider()
+            analyzerAutoFinalPassProvider: RecordingTranscriptionViewModel.liveAnalyzerAutoFinalPassProvider(),
+            // 完成后把插入的图片内嵌进 .md（隐藏开关 recording.images.embed，缺省开）
+            embedImagesProvider: RecordingTranscriptionViewModel.liveEmbedImagesProvider()
         )
         let view = RecordingTranscriptionView(viewModel: viewModel)
             .environmentObject(LocalizationManager.shared)
@@ -511,8 +513,8 @@ struct RecordingTranscriptionView: View {
                     .foregroundColor(TranscriptionTheme.textSecondary)
                     .fixedSize()
             }
-            // 有图片批次在后台复制/生成缩略图：小转圈（复制完缩略图与张数一起出现）
-            if viewModel.pendingImageInsertions > 0 {
+            // 有图片批次在后台复制/生成缩略图，或完成后正把图片内嵌进文稿：小转圈
+            if viewModel.pendingImageInsertions > 0 || viewModel.isEmbeddingImages {
                 ProgressView().controlSize(.small)
             }
 
