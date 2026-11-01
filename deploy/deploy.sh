@@ -52,6 +52,10 @@ sg_tree_ok() {  # $1＝目录；它是某个 git 工作树的根、HEAD 等于 $
     head="$(git -C "$1" rev-parse -q --verify 'HEAD^{commit}')" || return 1
     [ "${head}" = "$2" ] || return 1
     st="$(git -C "$1" status --porcelain --untracked-files=normal)" || return 1
+    [ -z "${st}" ] || return 1
+    # 只按仓内 .gitignore 忽略时也不许有未跟踪文件：副本共享主仓的 .git/info/exclude 与全局忽略，被它们藏起来的
+    # .swift 等 status 看不到，xcodegen 却按目录照样收进包（config.local.sh、_local/、构建产物由仓内 .gitignore 忽略）
+    st="$(git -C "$1" ls-files --others --exclude-per-directory=.gitignore)" || return 1
     [ -z "${st}" ]
 }
 if [ "${SHIP_GATE_DRILL:-}" = "1" ]; then

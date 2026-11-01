@@ -128,10 +128,19 @@ verify_dmg_contents() {
 SG_PROV_PATH="${DMG_PATH}.provenance.json"
 SG_START_HEAD=""
 SG_START_DIRTY=true
+# 干净＝git status 不报改动与未跟踪，且只按仓内 .gitignore 忽略时也没有未跟踪文件：.git/info/exclude、全局忽略文件
+# 藏起来的未提交源文件 status 看不到，xcodegen 却按目录照样收进包（构建产物由仓内 .gitignore 忽略，不受影响）
+sg_worktree_clean() {
+    local st
+    st="$(git -C "${REPO_ROOT}" status --porcelain --untracked-files=normal)" || return 1
+    [ -z "${st}" ] || return 1
+    st="$(git -C "${REPO_ROOT}" ls-files --others --exclude-per-directory=.gitignore)" || return 1
+    [ -z "${st}" ]
+}
 if SG_TOP="$(git -C "${REPO_ROOT}" rev-parse --show-toplevel 2>/dev/null)" \
    && [ "$(cd "${SG_TOP}" && pwd -P)" = "$(cd "${REPO_ROOT}" && pwd -P)" ] \
    && SG_START_HEAD="$(git -C "${REPO_ROOT}" rev-parse -q --verify 'HEAD^{commit}' 2>/dev/null)"; then
-    if SG_ST="$(git -C "${REPO_ROOT}" status --porcelain --untracked-files=normal)" && [ -z "${SG_ST}" ]; then
+    if sg_worktree_clean; then
         SG_START_DIRTY=false
     fi
 else
@@ -496,7 +505,7 @@ if [ -n "${SG_START_HEAD}" ]; then
     if ! SG_END_HEAD="$(git -C "${REPO_ROOT}" rev-parse -q --verify 'HEAD^{commit}')" || [ "${SG_END_HEAD}" != "${SG_START_HEAD}" ]; then
         SG_DIRTY=true
     fi
-    if ! SG_ST="$(git -C "${REPO_ROOT}" status --porcelain --untracked-files=normal)" || [ -n "${SG_ST}" ]; then
+    if ! sg_worktree_clean; then
         SG_DIRTY=true
     fi
     SG_SHA256="$(shasum -a 256 "${DMG_PATH}" | awk '{print $1}')"
