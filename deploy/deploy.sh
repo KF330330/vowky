@@ -51,7 +51,7 @@ sg_tree_ok() {  # $1＝目录；它是某个 git 工作树的根、HEAD 等于 $
     [ "$(cd "${top}" && pwd -P)" = "$(cd "$1" && pwd -P)" ] || return 1
     head="$(git -C "$1" rev-parse -q --verify 'HEAD^{commit}')" || return 1
     [ "${head}" = "$2" ] || return 1
-    st="$(git -C "$1" status --porcelain)" || return 1
+    st="$(git -C "$1" status --porcelain --untracked-files=normal)" || return 1
     [ -z "${st}" ]
 }
 if [ "${SHIP_GATE_DRILL:-}" = "1" ]; then
