@@ -3,6 +3,8 @@ import Sparkle
 
 @main
 struct VowKyApp: App {
+    // 必须是第一个属性：单测宿主里先把 UserDefaults.standard 换成临时 suite，再初始化后面任何会读写偏好的东西
+    private let testHostSandbox: Void = TestHostSandbox.installIfNeeded()
     @NSApplicationDelegateAdaptor(AppDelegate.self) var appDelegate
 
     static let automaticUpdateChecksDefaultsKey = "automaticUpdateChecksEnabled"

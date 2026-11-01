@@ -6,7 +6,167 @@
 set -euo pipefail
 
 SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd)"
+# >>> ship-gate（上线闸 D2 段〇：固定副本）
+# 部署只从「要发的提交 X」的固定分离副本构建：主仓工作区与别的会话共用，构建期间被改了再改回，前后核 HEAD 与干净都查不出。
+# 主仓里运行：X＝HEAD → 建或复用 ~/Library/Caches/ship-gate/vowky-build/<X 前 12 位>（复用前核 HEAD 与干净，不符删掉重建）
+# → 拷入构建要读的被忽略文件（deploy/config.local.sh 拷贝；_local/website 符号链接回主仓）→ 带 VOWKY_PINNED_SHA=X
+# 转去执行副本里的本脚本。副本里运行（VOWKY_PINNED_SHA 已设）：核「本脚本所在仓就是该副本、HEAD 等于 X、副本干净」，
+# 不符退出 6（VOWKY_PINNED_SHA 只在副本里有效，在别处手设即退 6）。部署成功后删副本；失败保留，供 make deploy-resume 续用。
+# 本机没装上线闸（如别人克隆本仓）时跳过检查与副本，照旧在当前树构建；HEAD 为空或 ship_ci 不可执行一律退 6。
+# SHIP_GATE_DRILL=1＝演练：不建副本、不读 config、不构建、不连网，只在当前树做入口 deploy 的检查（SHIP_GATE_DRILL_SHA
+# 只在演练模式读），给了 SHIP_GATE_DRILL_ARTIFACT 再做入口 upload 的检查，然后一律退 6。运行器内部的 SHIP_GATE_RUN 照常透传。
+if [ -z "${HOME:-}" ]; then
+    echo "FAIL ship-gate HOME 为空，找不到上线闸，未部署" >&2
+    exit 6
+fi
+SG_DIR="${HOME}/.claude/hooks/ship-gate"
+SG_SHIP_CI="${SG_DIR}/ship_ci"
+SG_CACHE="${HOME}/Library/Caches/ship-gate/vowky-build"
+SG_ROOT="$(cd "${SCRIPT_DIR}/.." && pwd -P)"
+SG_ON=0
+if [ -d "${SG_DIR}" ]; then
+    if [ ! -f "${SG_SHIP_CI}" ] || [ ! -x "${SG_SHIP_CI}" ]; then
+        echo "FAIL ship-gate 上线闸 ${SG_SHIP_CI} 不可执行，未部署" >&2
+        exit 6
+    fi
+    SG_ON=1
+elif [ "${SHIP_GATE_DRILL:-}" = "1" ]; then   # 演练永远不部署：没走到检查也一样
+    echo "FAIL ship-gate 演练模式：本机没装上线闸 ${SG_DIR}，没做检查，未部署" >&2
+    exit 6
+fi
+sg_is_sha() {   # $1 是 40 位小写十六进制提交号 → 0
+    case "$1" in *[!0-9a-f]*|"") return 1 ;; esac
+    [ "${#1}" -eq 40 ]
+}
+sg_base() {     # 远端 master 是 $1 的祖先时输出它（作 --base，相对公开版本的改动都要审过），否则输出空
+    local rem
+    if rem="$(git -C "${SG_ROOT}" rev-parse -q --verify refs/remotes/origin/master)" &&
+       git -C "${SG_ROOT}" merge-base --is-ancestor "${rem}" "$1" 2>/dev/null; then
+        echo "${rem}"
+    fi
+}
+sg_tree_ok() {  # $1＝目录；它是某个 git 工作树的根、HEAD 等于 $2、git status --porcelain 为空 → 0
+    local top head st
+    top="$(git -C "$1" rev-parse --show-toplevel 2>/dev/null)" || return 1
+    [ "$(cd "${top}" && pwd -P)" = "$(cd "$1" && pwd -P)" ] || return 1
+    head="$(git -C "$1" rev-parse -q --verify 'HEAD^{commit}')" || return 1
+    [ "${head}" = "$2" ] || return 1
+    st="$(git -C "$1" status --porcelain)" || return 1
+    [ -z "${st}" ]
+}
+if [ "${SHIP_GATE_DRILL:-}" = "1" ]; then
+    if ! SG_SHA="$(git -C "${SG_ROOT}" rev-parse -q --verify 'HEAD^{commit}')"; then
+        echo "FAIL ship-gate 演练模式：取不到 ${SG_ROOT} 的 HEAD 提交，未部署" >&2
+        exit 6
+    fi
+    SG_SHA="${SHIP_GATE_DRILL_SHA:-${SG_SHA}}"   # 只在演练模式读
+    SG_BASE="$(sg_base "${SG_SHA}")"
+    if "${SG_SHIP_CI}" check vowky --entry deploy --sha "${SG_SHA}" ${SG_BASE:+--base "${SG_BASE}"}; then
+        SG_RC=0
+    else
+        SG_RC=$?
+    fi
+    SG_RC2="未做（没给 SHIP_GATE_DRILL_ARTIFACT）"
+    if [ -n "${SHIP_GATE_DRILL_ARTIFACT:-}" ]; then
+        if "${SG_SHIP_CI}" check vowky --entry upload --sha "${SG_SHA}" --artifact "${SHIP_GATE_DRILL_ARTIFACT}"; then
+            SG_RC2=0
+        else
+            SG_RC2=$?
+        fi
+    fi
+    echo "FAIL ship-gate 演练模式：入口 deploy 检查 ${SG_SHA:0:12} 退出码 ${SG_RC}，入口 upload 检查退出码 ${SG_RC2}，未部署" >&2
+    exit 6
+fi
+if [ -n "${VOWKY_PINNED_SHA:-}" ]; then
+    SG_EXPECT=""
+    if sg_is_sha "${VOWKY_PINNED_SHA}"; then
+        SG_EXPECT="$(cd "${SG_CACHE}/${VOWKY_PINNED_SHA:0:12}" 2>/dev/null && pwd -P || true)"
+    fi
+    if [ -z "${SG_EXPECT}" ] || [ "${SG_ROOT}" != "${SG_EXPECT}" ]; then
+        echo "FAIL ship-gate VOWKY_PINNED_SHA 只在固定副本 ${SG_CACHE}/<提交前 12 位> 里有效，本脚本在 ${SG_ROOT}，未部署" >&2
+        exit 6
+    fi
+    if ! sg_tree_ok "${SG_ROOT}" "${VOWKY_PINNED_SHA}"; then
+        echo "FAIL ship-gate 固定副本 ${SG_ROOT} 的 HEAD 不是 ${VOWKY_PINNED_SHA:0:12} 或不干净，未部署（回主仓重跑会删掉重建）" >&2
+        exit 6
+    fi
+    sg_remove_copy() {   # 部署成功（退出码 0）才删副本；失败保留，供 make deploy-resume 续用
+        local rc=$? gd
+        [ "${rc}" -eq 0 ] || return 0
+        cd /
+        if gd="$(git -C "${SG_ROOT}" rev-parse --path-format=absolute --git-common-dir 2>/dev/null)" &&
+           git --git-dir="${gd}" worktree remove --force "${SG_ROOT}"; then
+            echo "✓ 已删除固定副本 ${SG_ROOT}"
+        else
+            echo "⚠ 固定副本 ${SG_ROOT} 没删掉，可手动 git worktree remove --force" >&2
+        fi
+    }
+    trap sg_remove_copy EXIT
+    echo "▸ 上线闸：在固定副本 ${SG_ROOT} 里部署 ${VOWKY_PINNED_SHA:0:12}"
+elif [ "${SG_ON}" = "1" ]; then
+    if ! SG_X="$(git -C "${SG_ROOT}" rev-parse -q --verify 'HEAD^{commit}')" || ! sg_is_sha "${SG_X}"; then
+        echo "FAIL ship-gate 取不到 ${SG_ROOT} 的 HEAD 提交，未部署" >&2
+        exit 6
+    fi
+    SG_COPY="${SG_CACHE}/${SG_X:0:12}"
+    if [ -e "${SG_COPY}" ] || [ -L "${SG_COPY}" ]; then
+        if sg_tree_ok "${SG_COPY}" "${SG_X}" &&
+           [ "$(git -C "${SG_COPY}" rev-parse --path-format=absolute --git-common-dir 2>/dev/null)" = \
+             "$(git -C "${SG_ROOT}" rev-parse --path-format=absolute --git-common-dir 2>/dev/null)" ]; then
+            echo "▸ 上线闸：复用固定副本 ${SG_COPY}"
+        else
+            echo "▸ 上线闸：固定副本 ${SG_COPY} 的 HEAD 不是 ${SG_X:0:12}、不干净或不属于本仓，删掉重建"
+            git -C "${SG_ROOT}" worktree remove --force --force "${SG_COPY}" >/dev/null 2>&1 || true
+            rm -rf "${SG_COPY}"
+        fi
+    fi
+    if [ ! -e "${SG_COPY}" ]; then
+        mkdir -p "${SG_CACHE}"
+        if ! git -C "${SG_ROOT}" worktree add -f --detach "${SG_COPY}" "${SG_X}"; then
+            echo "FAIL ship-gate 建固定副本 ${SG_COPY} 失败，未部署" >&2
+            exit 6
+        fi
+        echo "▸ 上线闸：已建固定副本 ${SG_COPY}（${SG_X:0:12}）"
+    fi
+    if [ -f "${SG_ROOT}/deploy/config.local.sh" ]; then
+        cp -p "${SG_ROOT}/deploy/config.local.sh" "${SG_COPY}/deploy/config.local.sh"
+    fi
+    if [ -e "${SG_ROOT}/_local/website" ]; then   # _local 须是真目录（.gitignore 的 _local/ 只认目录），里面再链回主仓
+        mkdir -p "${SG_COPY}/_local"
+        ln -sfn "${SG_ROOT}/_local/website" "${SG_COPY}/_local/website"
+    fi
+    if ! sg_tree_ok "${SG_COPY}" "${SG_X}"; then
+        echo "FAIL ship-gate 拷入被忽略文件后固定副本 ${SG_COPY} 不干净，未部署" >&2
+        exit 6
+    fi
+    cd "${SG_COPY}"
+    exec env VOWKY_PINNED_SHA="${SG_X}" RESUME="${RESUME:-}" SKIP_NOTARIZE="${SKIP_NOTARIZE:-}" \
+        /bin/bash "${SG_COPY}/deploy/deploy.sh" "$@"
+else
+    echo "（本机没装上线闸 ${SG_DIR}，跳过部署前检查与固定副本，在当前树构建）" >&2
+fi
+# <<< ship-gate
 source "${SCRIPT_DIR}/config.sh"
+# >>> ship-gate（上线闸 D2 段一：入口 deploy）
+# 构建之前查「要发的提交（固定副本的 HEAD）测过、审过、主仓干净没有」（登记入口 vowky/deploy），早拦免得白跑构建与公证。
+# 远端 master 是它的祖先时作 --base。不过退 6。本机没装上线闸时段〇已提示跳过。
+if [ "${SG_ON}" = "1" ]; then
+    if ! SG_SHA="$(git -C "${SG_ROOT}" rev-parse -q --verify 'HEAD^{commit}')"; then
+        echo "FAIL ship-gate 取不到 ${SG_ROOT} 的 HEAD 提交，未部署" >&2
+        exit 6
+    fi
+    SG_BASE="$(sg_base "${SG_SHA}")"
+    if "${SG_SHIP_CI}" check vowky --entry deploy --sha "${SG_SHA}" ${SG_BASE:+--base "${SG_BASE}"}; then
+        SG_RC=0
+    else
+        SG_RC=$?
+    fi
+    if [ "${SG_RC}" -ne 0 ]; then
+        echo "FAIL ship-gate 上线闸拒绝部署 ${SG_SHA:0:12}（ship_ci check 入口 deploy 退出码 ${SG_RC}，原因见上方 [上线闸] 行），未构建" >&2
+        exit 6
+    fi
+fi
+# <<< ship-gate
 
 log_info "部署 VowKy → ${DOMAIN}"
 
@@ -27,6 +187,21 @@ if [ ! -f "${DMG_PATH}" ]; then
     log_error "DMG 不存在: ${DMG_PATH}"
     exit 1
 fi
+# >>> ship-gate（上线闸 D2 段二：入口 upload）
+# 第一次远端写之前查「要传的这个 DMG 就是测过的提交打的」（登记入口 vowky/upload）：DMG 旁来源记录
+# （build.sh 写的 <DMG>.provenance.json）的提交等于段一的提交、不脏、大小与 sha256 和文件实算相同。不过退 6。
+if [ "${SG_ON}" = "1" ]; then
+    if "${SG_SHIP_CI}" check vowky --entry upload --sha "${SG_SHA}" --artifact "${DMG_PATH}"; then
+        SG_RC=0
+    else
+        SG_RC=$?
+    fi
+    if [ "${SG_RC}" -ne 0 ]; then
+        echo "FAIL ship-gate 上线闸拒绝上传 ${DMG_NAME}（${SG_SHA:0:12}，ship_ci check 入口 upload 退出码 ${SG_RC}，原因见上方 [上线闸] 行），未上传" >&2
+        exit 6
+    fi
+fi
+# <<< ship-gate
 
 # 版本说明强制要求存在且非空（中英双语）：appcast 与 GitHub Release 都需要它
 for rn_path in "${RELEASE_NOTES_PATH}" "${EN_RELEASE_NOTES_PATH}"; do

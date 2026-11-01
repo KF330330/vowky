@@ -39,7 +39,9 @@ final class HistoryStore {
             )
             dbPath = custom.path
         } else {
-            let dir = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask).first!
+            // 单测宿主里 shared 库开在临时目录，测试写库不进用户真实历史（TestHostSandbox）
+            let dir = TestHostSandbox.isActive ? TestHostSandbox.directory
+                : FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask).first!
                 .appendingPathComponent("VowKy", isDirectory: true)
             try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
             dbPath = dir.appendingPathComponent("history.db").path

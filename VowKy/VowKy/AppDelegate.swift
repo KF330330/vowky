@@ -30,6 +30,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             checkOptionSpaceConflict()
         }
 
+        // 单测宿主不做启动录音恢复：它会原地修写用户真实录音目录里的 WAV、删 .inprogress（TestHostSandbox）
+        guard !TestHostSandbox.isActive else { return }
         // 扫描独立录音窗口的崩溃残留文件，修复 WAV header 后提示用户位置
         Task { @MainActor in
             let artifacts = RecordingCrashRecoveryService().scanAndRepair()

@@ -120,6 +120,60 @@ verify_dmg_contents() {
     rmdir "$mount_dir"
 }
 
+# >>> ship-gate（上线闸 D2：来源记录与 RESUME 复用条件）
+# 构建开头记下 HEAD 与工作区是否干净（git status --porcelain：含未跟踪、不含被忽略的），结尾再核一次，
+# 在最终 DMG（公证、staple、校验之后）旁写 <DMG>.provenance.json，供上线闸 check --artifact 核「要传的包就是这个提交打的」。
+# 任一次不干净、或构建期间 HEAD 变了，记 dirty=true（上线闸会拒绝上传）。不在 git 仓里（如源码包）时不写来源记录。
+# RESUME=1 复用旧 DMG 多一条：来源记录核得过（提交等于当前 HEAD、不脏、大小与 sha256 对得上），否则打印原因、照常构建。
+SG_PROV_PATH="${DMG_PATH}.provenance.json"
+SG_START_HEAD=""
+SG_START_DIRTY=true
+if SG_TOP="$(git -C "${REPO_ROOT}" rev-parse --show-toplevel 2>/dev/null)" \
+   && [ "$(cd "${SG_TOP}" && pwd -P)" = "$(cd "${REPO_ROOT}" && pwd -P)" ] \
+   && SG_START_HEAD="$(git -C "${REPO_ROOT}" rev-parse -q --verify 'HEAD^{commit}' 2>/dev/null)"; then
+    if SG_ST="$(git -C "${REPO_ROOT}" status --porcelain)" && [ -z "${SG_ST}" ]; then
+        SG_START_DIRTY=false
+    fi
+else
+    SG_START_HEAD=""
+    log_warn "${REPO_ROOT} 不是 git 仓，本次不写来源记录（上线闸会拒绝上传这个包）"
+fi
+case "${VERSION}${BUILD}" in
+    *[!0-9A-Za-z._-]*)
+        log_error "版本号或 build 号含 [0-9A-Za-z._-] 以外的字符（${VERSION} / ${BUILD}），来源记录无法安全写入"
+        exit 1
+        ;;
+esac
+
+# 用法: sg_provenance_ok <DMG> <期望提交>；核得过返回 0，否则在 stdout 打印原因并返回 1
+sg_provenance_ok() {
+    local f="$1" want="$2" p="$1.provenance.json" got actual
+    [ -n "${want}" ] || { echo "取不到当前 HEAD"; return 1; }
+    [ -f "${p}" ] || { echo "缺来源记录 ${p}"; return 1; }
+    [ "$(plutil -type v "${p}" 2>/dev/null)" = "integer" ] && [ "$(plutil -extract v raw -o - "${p}")" = "1" ] \
+        || { echo "来源记录版本不是 1"; return 1; }
+    got="$(plutil -extract commit raw -o - "${p}" 2>/dev/null || true)"
+    [ "${got}" = "${want}" ] || { echo "来源记录的提交 ${got:-无} 不是当前 HEAD ${want}"; return 1; }
+    [ "$(plutil -type dirty "${p}" 2>/dev/null)" = "bool" ] && [ "$(plutil -extract dirty raw -o - "${p}")" = "false" ] \
+        || { echo "来源记录 dirty 不是 false（打包时工作区不干净）"; return 1; }
+    got="$(plutil -extract file raw -o - "${p}" 2>/dev/null || true)"
+    [ "${got}" = "$(basename "${f}")" ] || { echo "来源记录的文件名 ${got:-无} 与 $(basename "${f}") 不符"; return 1; }
+    got="$(plutil -extract size raw -o - "${p}" 2>/dev/null || true)"
+    actual="$(stat -f %z "${f}")"
+    [ "${got}" = "${actual}" ] || { echo "来源记录的大小 ${got:-无} 与文件实际 ${actual} 不符"; return 1; }
+    got="$(plutil -extract sha256 raw -o - "${p}" 2>/dev/null || true)"
+    actual="$(shasum -a 256 "${f}" | awk '{print $1}')"
+    [ "${got}" = "${actual}" ] || { echo "来源记录的 sha256 与文件实算不符"; return 1; }
+    return 0
+}
+
+if [ "${RESUME:-}" = "1" ] && [ -f "${DMG_PATH}" ]; then
+    if ! SG_WHY="$(sg_provenance_ok "${DMG_PATH}" "${SG_START_HEAD}")"; then
+        log_warn "RESUME=1 但不复用旧 DMG：${SG_WHY}，按正常流程重新构建"
+        RESUME=0
+    fi
+fi
+# <<< ship-gate
 # ============================================================
 # RESUME：上传(rsync/GitHub)失败后的廉价重试
 # ============================================================
@@ -436,6 +490,28 @@ fi
 
 verify_dmg_contents
 
+# >>> ship-gate（上线闸 D2：写来源记录）
+if [ -n "${SG_START_HEAD}" ]; then
+    SG_DIRTY="${SG_START_DIRTY}"
+    if ! SG_END_HEAD="$(git -C "${REPO_ROOT}" rev-parse -q --verify 'HEAD^{commit}')" || [ "${SG_END_HEAD}" != "${SG_START_HEAD}" ]; then
+        SG_DIRTY=true
+    fi
+    if ! SG_ST="$(git -C "${REPO_ROOT}" status --porcelain)" || [ -n "${SG_ST}" ]; then
+        SG_DIRTY=true
+    fi
+    SG_SHA256="$(shasum -a 256 "${DMG_PATH}" | awk '{print $1}')"
+    SG_SIZE="$(stat -f %z "${DMG_PATH}")"
+    SG_CREATED="$(date -u +"%Y-%m-%dT%H:%M:%SZ")"
+    printf '{"v":1,"commit":"%s","dirty":%s,"sha256":"%s","size":%s,"file":"%s","version":"%s","build":"%s","created":"%s","tool":"vowky-build.sh"}\n' \
+        "${SG_START_HEAD}" "${SG_DIRTY}" "${SG_SHA256}" "${SG_SIZE}" "${DMG_NAME}" "${VERSION}" "${BUILD}" "${SG_CREATED}" \
+        > "${SG_PROV_PATH}.tmp"
+    mv -f "${SG_PROV_PATH}.tmp" "${SG_PROV_PATH}"
+    log_ok "来源记录: ${SG_PROV_PATH}（提交 ${SG_START_HEAD:0:12}，dirty=${SG_DIRTY}）"
+    if [ "${SG_DIRTY}" = true ]; then
+        log_warn "构建开头或结尾工作区不干净、或构建期间 HEAD 变了：来源记录记 dirty=true，上线闸会拒绝上传这个包"
+    fi
+fi
+# <<< ship-gate
 # ============================================================
 # 输出摘要
 # ============================================================
