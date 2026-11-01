@@ -56,7 +56,12 @@ sg_tree_ok() {  # $1＝目录；它是某个 git 工作树的根、HEAD 等于 $
     # 只按仓内 .gitignore 忽略时也不许有未跟踪文件：副本共享主仓的 .git/info/exclude 与全局忽略，被它们藏起来的
     # .swift 等 status 看不到，xcodegen 却按目录照样收进包（config.local.sh、_local/、构建产物由仓内 .gitignore 忽略）
     st="$(git -C "$1" ls-files --others --exclude-per-directory=.gitignore)" || return 1
-    [ -z "${st}" ]
+    [ -z "${st}" ] || return 1
+    # 已跟踪文件被标 assume-unchanged（ls-files -v 小写标记）或 skip-worktree（S）后再改，status 也看不到：有这种条目即不干净
+    st="$(git -C "$1" ls-files -v)" || return 1
+    local rc=0
+    grep -q '^[[:lower:]S] ' <<< "${st}" || rc=$?
+    [ "${rc}" -eq 1 ]   # 1＝没有这种条目；0＝有；2＝grep 出错，都算不干净
 }
 if [ "${SHIP_GATE_DRILL:-}" = "1" ]; then
     if ! SG_SHA="$(git -C "${SG_ROOT}" rev-parse -q --verify 'HEAD^{commit}')"; then

@@ -135,7 +135,12 @@ sg_worktree_clean() {
     st="$(git -C "${REPO_ROOT}" status --porcelain --untracked-files=normal)" || return 1
     [ -z "${st}" ] || return 1
     st="$(git -C "${REPO_ROOT}" ls-files --others --exclude-per-directory=.gitignore)" || return 1
-    [ -z "${st}" ]
+    [ -z "${st}" ] || return 1
+    # 已跟踪文件被标 assume-unchanged（ls-files -v 小写标记）或 skip-worktree（S）后再改，status 也看不到：有这种条目即不干净
+    st="$(git -C "${REPO_ROOT}" ls-files -v)" || return 1
+    local rc=0
+    grep -q '^[[:lower:]S] ' <<< "${st}" || rc=$?
+    [ "${rc}" -eq 1 ]   # 1＝没有这种条目；0＝有；2＝grep 出错，都算不干净
 }
 if SG_TOP="$(git -C "${REPO_ROOT}" rev-parse --show-toplevel 2>/dev/null)" \
    && [ "$(cd "${SG_TOP}" && pwd -P)" = "$(cd "${REPO_ROOT}" && pwd -P)" ] \
