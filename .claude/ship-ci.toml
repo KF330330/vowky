@@ -1,0 +1,23 @@
+# VowKy 上线闸配置（ship-gate D2）：怎么测「要部署或推送的那个提交」；闸一律从被测提交读本文件。
+# 本文件一改配置哈希就变，须重新 ship_ci approve，首次以外要用户原话。
+# 测试宿主就是整个 App（启动即读写偏好、打开历史库、做录音崩溃恢复），隔离分两层：TEST_RUNNER_CFFIXED_USER_HOME 把测试进程的
+# 家目录指到工作树内 .ship-home（Application Support、Documents 等文件路径）；偏好归 cfprefsd 管、不认它，由代码里的
+# TestHostSandbox 换成临时 suite，历史库与录音恢复也由它兜底。去掉任一层按 REVIEW.md 第 4 条严重报。
+# 跳过的两条用例要辅助功能权限（CGEvent tap），无人值守时恒红。
+[resources]
+lock = "vowky-full"
+
+[fp]
+ignore = ["*.md", "design-mockups/**"]
+
+[[stage]]
+name = "xcode-test"
+cmd = "(cd VowKy && xcodegen generate) && mkdir -p {wt}/.ship-home && TEST_RUNNER_CFFIXED_USER_HOME={wt}/.ship-home DEVELOPER_DIR=/Applications/Xcode-26.app/Contents/Developer xcodebuild test -project VowKy/VowKy.xcodeproj -scheme VowKy -destination 'platform=macOS' -derivedDataPath {wt}/.ship-dd -skip-testing:VowKyTests/CGEventTapTests/test50_tapCreation_returnsTrue -skip-testing:VowKyTests/CGEventSimulationTests/test76_silentToggle_noHang"
+budget_s = 3600
+
+[[stage]]
+name = "shellcheck-new"
+cmd = "shellcheck -S error -f json1 {changed}"
+compare = "new-only"
+parse = "shellcheck-json"
+changed_only = ["deploy/*.sh"]
