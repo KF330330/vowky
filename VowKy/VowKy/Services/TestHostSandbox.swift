@@ -7,6 +7,8 @@ import ObjectiveC
 /// - NSPasteboard.general 换成测试专用的剪贴板：用例和被测代码照常读写，系统剪贴板不动。
 /// - TextOutputService 合成的按键只发给本进程（它的 post 看 isActive）：发到系统事件流的话，测试进程拿得到辅助功能授权时
 ///   （从有授权的终端直接启动就拿得到）这些字会真的打进用户当时在用的窗口。
+/// - 不碰系统登录项，连状态也不问（LaunchAtLogin 看 isActive）；也不弹新手引导窗口（VowKyApp.checkOnboarding 看 isActive）：
+///   引导窗口会抢走用户的键盘焦点，被回车推着走完就登记开机自启、启动全局快捷键监听。
 /// 两个入口：宿主 App 启动（VowKyApp 的第一个存储属性）；不起 App、由 xctest 直接加载测试包（VowKyTests 的主类 TestBundleBootstrap）。
 /// 生产环境里没有这两个环境变量、也没加载 XCTest，这里什么都不做。
 enum TestHostSandbox {

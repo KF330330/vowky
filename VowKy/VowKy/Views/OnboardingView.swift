@@ -1,7 +1,6 @@
 import SwiftUI
 import AppKit
 import Combine
-import ServiceManagement
 
 // MARK: - Onboarding Step
 
@@ -145,7 +144,7 @@ final class OnboardingViewModel: ObservableObject {
         // startHotkey() 已在进入 Try It 步骤时调用，内部有 guard 防重复
         appState?.startHotkey()
         // 默认开启开机自启
-        try? SMAppService.mainApp.register()
+        try? LaunchAtLogin.setEnabled(true)
         onComplete?()
     }
 

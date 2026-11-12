@@ -119,6 +119,8 @@ struct VowKyApp: App {
     private func checkOnboarding() {
         let hasCompleted = UserDefaults.standard.bool(forKey: "hasCompletedOnboarding")
         guard !hasCompleted else { return }
+        // 单测宿主的临时偏好里永远是「没走过引导」，但不弹引导窗口（理由见 TestHostSandbox）
+        guard !TestHostSandbox.isActive else { return }
         DispatchQueue.main.asyncAfter(deadline: .now() + 0.5) {
             OnboardingWindowController.shared.showWindow(appState: appState)
         }

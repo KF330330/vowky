@@ -1,6 +1,5 @@
 import SwiftUI
 import AppKit
-import ServiceManagement
 import Combine
 import Sparkle
 
@@ -192,7 +191,7 @@ final class HotkeyRecorder: ObservableObject {
 struct SettingsView: View {
     @EnvironmentObject private var loc: LocalizationManager
     @State private var isAccessibilityGranted = AXIsProcessTrusted()
-    @State private var launchAtLogin = SMAppService.mainApp.status == .enabled
+    @State private var launchAtLogin = LaunchAtLogin.isEnabled
     @State private var isHoldMode = HotkeyConfig.current.isHoldMode
     @StateObject private var hotkeyRecorder = HotkeyRecorder()
     @State private var autoCopyToClipboard = UserDefaults.standard.bool(forKey: "autoCopyToClipboard")
@@ -328,11 +327,7 @@ struct SettingsView: View {
                 Toggle(loc.string("settings.general.launchAtLogin"), isOn: $launchAtLogin)
                     .onChange(of: launchAtLogin) { newValue in
                         do {
-                            if newValue {
-                                try SMAppService.mainApp.register()
-                            } else {
-                                try SMAppService.mainApp.unregister()
-                            }
+                            try LaunchAtLogin.setEnabled(newValue)
                             AnalyticsService.shared.track("launch_login_toggle", data: ["on": newValue])
                         } catch {
                             // Revert on failure
@@ -520,7 +515,7 @@ struct SettingsView: View {
         .frame(width: 420, height: 720)
         .onAppear {
             isAccessibilityGranted = AXIsProcessTrusted()
-            launchAtLogin = SMAppService.mainApp.status == .enabled
+            launchAtLogin = LaunchAtLogin.isEnabled
             hotkeyRecorder.refreshDisplay()
             isHoldMode = HotkeyConfig.current.isHoldMode
         }
