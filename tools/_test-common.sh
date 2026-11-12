@@ -46,16 +46,28 @@ st_build() {
         return 2
     fi
     touch "$stamp.new"   # 记在 xcodebuild 开始之前：构建期间改的文件下次仍算新
-    # -IDEPackageSupportDisableManifestSandbox：依赖工具自己要起沙箱，在别的沙箱里起不来。
-    if ! xcodebuild build-for-testing -project VowKy/VowKy.xcodeproj -scheme VowKy -destination 'platform=macOS' \
-        -derivedDataPath "$ST_BUILD" CODE_SIGNING_ALLOWED=NO -IDEPackageSupportDisableManifestSandbox=YES \
-        >"$ST_LOGS/build.log" 2>&1; then
-        echo "构建失败（$ST_LOGS/build.log）：" >&2
-        grep -E "error:|BUILD FAILED" "$ST_LOGS/build.log" | cut -c1-400 | tail -20 >&2
-        rm -f "$stamp.new"
-        return 2
+    if ! st_xcodebuild; then
+        local failed=1
+        # 仓库里预编译的库（Libraries/ 下的 xcframework）换过版本后，旧构建目录里的模块缓存不会自己失效，
+        # xcodebuild 会一直报这一句。只有这种情况清掉旧产物从头再构建一次；别的构建错误不重试。
+        if grep -q "has been modified since the module file" "$ST_LOGS/build.log"; then
+            echo "构建目录里的模块缓存过期了（预编译的库换过版本），清掉旧产物从头构建一次" >&2
+            rm -rf "$ST_BUILD/Build" "$ST_BUILD"/*.noindex
+            st_xcodebuild && failed=0
+        fi
+        if [ "$failed" -ne 0 ]; then
+            echo "构建失败（$ST_LOGS/build.log）：" >&2
+            grep -E "error:|BUILD FAILED" "$ST_LOGS/build.log" | cut -c1-400 | sort -u | tail -20 >&2
+            rm -f "$stamp.new"
+            return 2
+        fi
     fi
     mv "$stamp.new" "$stamp"
+}
+
+st_xcodebuild() {
+    xcodebuild build-for-testing -project VowKy/VowKy.xcodeproj -scheme VowKy -destination 'platform=macOS' \
+        -derivedDataPath "$ST_BUILD" CODE_SIGNING_ALLOWED=NO >"$ST_LOGS/build.log" 2>&1
 }
 
 # 每次运行用一个空的临时家目录。
@@ -68,6 +80,7 @@ st_fresh_home() {
 # 环境只给 PATH、TMPDIR、指到 .st-home/ 的家目录和无人值守标记，调用方环境里别的变量不带进去。
 # NSUnbufferedIO 让 App 的打印不攒缓冲（Xcode 跑测试时也设），日志才按发生的先后排。
 # env 直接换身成测试进程，中间不夹外壳：ST_PID 就是测试进程本身，卡住时 st_wait 才杀得到它。
+# 起完就从作业表里摘掉（disown）：测试进程崩了或被杀时，bash 不往脚本的输出里插「Trace/BPT trap」「Killed」这类提示。
 st_spawn() {
     local log=$1
     shift
@@ -75,6 +88,7 @@ st_spawn() {
     [ -n "${TMPDIR:-}" ] && base+=(TMPDIR="$TMPDIR")
     env -i "${base[@]}" "$@" >"$log" 2>&1 &
     ST_PID=$!
+    disown "$ST_PID"
 }
 
 # 直接启动 App、用 Xcode 自带的注入库把测试包带进去跑。
@@ -114,11 +128,13 @@ st_wait() {
             kill -9 "$pid" 2>/dev/null
             # shellcheck disable=SC2086  # 进程号列表，按词拆开正是要的
             [ -n "$children" ] && kill -9 $children 2>/dev/null
-            wait "$pid" 2>/dev/null
+            for _ in 1 2 3 4 5 6 7 8 9 10; do   # 等它真的退掉再返回，最多 5 秒
+                kill -0 "$pid" 2>/dev/null || break
+                sleep 0.5
+            done
             return 1
         fi
     done
-    wait "$pid" 2>/dev/null
     return 0
 }
 
