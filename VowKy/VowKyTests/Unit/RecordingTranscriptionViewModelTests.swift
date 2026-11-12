@@ -92,8 +92,8 @@ final class RecordingTranscriptionViewModelTests: XCTestCase {
         XCTAssertFalse(appState.isRecordingTranscriptionInProgress)
         XCTAssertNil(viewModel.output)
         XCTAssertEqual(recordedResults, [])
-        let contents = (try? FileManager.default.contentsOfDirectory(atPath: tempDir.path)) ?? []
-        XCTAssertTrue(contents.isEmpty)
+        let contents = try await outputDirectoryContentsAfterCancel()
+        XCTAssertTrue(contents.isEmpty, "取消后输出目录应清空：\(contents)")
     }
 
     func testFinalRecognizerNotReadyMarksFailedAndClearsAppGuard() async throws {
@@ -343,8 +343,8 @@ final class RecordingTranscriptionViewModelTests: XCTestCase {
         XCTAssertEqual(mockRecorder.stopCallCount, 1, "暂停中取消必须关闭引擎，否则麦克风泄漏")
         XCTAssertFalse(appState.isRecordingTranscriptionInProgress)
         XCTAssertNil(viewModel.output)
-        let contents = (try? FileManager.default.contentsOfDirectory(atPath: tempDir.path)) ?? []
-        XCTAssertTrue(contents.isEmpty)
+        let contents = try await outputDirectoryContentsAfterCancel()
+        XCTAssertTrue(contents.isEmpty, "取消后输出目录应清空：\(contents)")
     }
 
     func testElapsedSecondsFreezesWhilePausedAndDurationExcludesPause() async throws {
@@ -1367,7 +1367,7 @@ final class RecordingTranscriptionViewModelTests: XCTestCase {
 
         XCTAssertEqual(viewModel.state, .cancelled)
         XCTAssertNil(viewModel.preparedBaseName)
-        let contents = (try? FileManager.default.contentsOfDirectory(atPath: tempDir.path)) ?? []
+        let contents = try await outputDirectoryContentsAfterCancel()
         XCTAssertTrue(contents.isEmpty, "取消不改名、只删时间戳文件：\(contents)")
     }
 
@@ -1604,7 +1604,7 @@ final class RecordingTranscriptionViewModelTests: XCTestCase {
 
         viewModel.cancel()
 
-        let contents = (try? FileManager.default.contentsOfDirectory(atPath: tempDir.path)) ?? []
+        let contents = try await outputDirectoryContentsAfterCancel()
         XCTAssertTrue(contents.isEmpty, "取消后 .assets 目录不该残留：\(contents)")
         XCTAssertTrue(viewModel.insertedImages.isEmpty)
         XCTAssertTrue(viewModel.imageThumbnails.isEmpty)
@@ -1801,7 +1801,8 @@ final class RecordingTranscriptionViewModelTests: XCTestCase {
         viewModel.insertImages(urls: sources, anchorSeconds: 1, displaySeconds: 1)
         viewModel.cancel()
         await viewModel.awaitPendingImageWork()   // cancel() 不清链：在途任务跑完并自清理后才返回
-        XCTAssertEqual((try? FileManager.default.contentsOfDirectory(atPath: tempDir.path)) ?? [], [], "在途批次被取消后不该残留文件/目录")
+        let contents = try await outputDirectoryContentsAfterCancel()
+        XCTAssertEqual(contents, [], "在途批次被取消后不该残留文件/目录")
         XCTAssertTrue(viewModel.insertedImages.isEmpty)
         XCTAssertEqual(viewModel.pendingImageInsertions, 0)
     }
@@ -1918,12 +1919,23 @@ final class RecordingTranscriptionViewModelTests: XCTestCase {
         )
     }
 
+    /// cancel() 返回时界面状态已经复位，但录音引擎是在后台任务里收尾的（关文件、删「.wav.inprogress」标记），
+    /// 输出目录要等它收完才空。机器满载时这一步会晚于紧跟着的断言：等到目录空了为止，最多 5 秒，返回最后看到的内容。
+    private func outputDirectoryContentsAfterCancel() async throws -> [String] {
+        let deadline = Date().addingTimeInterval(5)
+        while true {
+            let contents = (try? FileManager.default.contentsOfDirectory(atPath: tempDir.path)) ?? []
+            if contents.isEmpty || Date() >= deadline { return contents }
+            try await Task.sleep(nanoseconds: 20_000_000)
+        }
+    }
+
     private func waitUntil(
         _ description: String,
         timeout: TimeInterval = 2,
         condition: @MainActor @escaping () -> Bool
     ) async throws {
-        let deadline = Date().addingTimeInterval(timeout)
+        let deadline = Date().addingTimeInterval(UnattendedRun.patience(timeout))
         while Date() < deadline {
             if condition() {
                 return

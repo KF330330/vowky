@@ -37,4 +37,11 @@ enum UnattendedRun {
     static func skip(_ reason: String) throws {
         if isActive { throw XCTSkip("无人值守不跑：\(reason)") }
     }
+
+    /// 「等到条件成立为止」的上限，无人值守时放宽到十倍。各用例里的上限是照空闲机器定的（一两秒）；无人值守那一遍降档跑，
+    /// 机器上还常常同时压着别的整套测试，同样的事要多花好几倍时间。条件一成立就返回，放宽上限不拖慢正常的运行，
+    /// 真卡住的照样到点报超时。各测试文件里的 waitUntil 一类辅助函数算截止时间时都过这里。
+    static func patience(_ seconds: TimeInterval) -> TimeInterval {
+        isActive ? seconds * 10 : seconds
+    }
 }

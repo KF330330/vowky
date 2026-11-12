@@ -834,7 +834,7 @@ final class FileTranscriptionViewModelTests: XCTestCase {
         timeout: TimeInterval = 2,
         condition: @MainActor @escaping () -> Bool
     ) async throws {
-        let deadline = Date().addingTimeInterval(timeout)
+        let deadline = Date().addingTimeInterval(UnattendedRun.patience(timeout))
         while Date() < deadline {
             if condition() {
                 return

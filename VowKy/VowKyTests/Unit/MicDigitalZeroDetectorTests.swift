@@ -190,7 +190,7 @@ private final class EventLog {
     }
 
     func waitForEvents(count: Int, timeout: TimeInterval) -> Bool {
-        let deadline = Date().addingTimeInterval(timeout)
+        let deadline = Date().addingTimeInterval(UnattendedRun.patience(timeout))
         while Date() < deadline {
             if events.count >= count { return true }
             RunLoop.current.run(until: Date().addingTimeInterval(0.02))

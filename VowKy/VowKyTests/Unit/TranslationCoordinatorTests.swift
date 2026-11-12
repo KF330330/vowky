@@ -20,7 +20,7 @@ final class TranslationCoordinatorTests: XCTestCase {
         timeout: TimeInterval = 3,
         _ condition: @MainActor () -> Bool
     ) async {
-        let deadline = Date().addingTimeInterval(timeout)
+        let deadline = Date().addingTimeInterval(UnattendedRun.patience(timeout))
         while !condition() && Date() < deadline {
             try? await Task.sleep(nanoseconds: 20_000_000)
         }

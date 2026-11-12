@@ -136,7 +136,7 @@ final class AudioRecorderWatchdogTests: XCTestCase {
 
     /// 等待收集器累计到指定样本数（轮询，避免依赖回调时序）。
     private func waitForSamples(_ collector: SampleCollector, atLeast target: Int, timeout: TimeInterval) -> Bool {
-        let deadline = Date().addingTimeInterval(timeout)
+        let deadline = Date().addingTimeInterval(UnattendedRun.patience(timeout))
         while Date() < deadline {
             if collector.count >= target { return true }
             RunLoop.current.run(until: Date().addingTimeInterval(0.02))

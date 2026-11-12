@@ -27,6 +27,13 @@ fi
 export DEVELOPER_DIR
 ST_PLATFORM=$DEVELOPER_DIR/Platforms/MacOSX.platform/Developer
 
+# xcodegen 从环境变量 USER 认用户名，没有就报「Couldn't find current username」。
+# 大总管独立验收给的环境里只有 PATH、HOME、TMPDIR，这里补上。
+if [ -z "${USER:-}" ]; then
+    USER=$(id -un)
+    export USER
+fi
+
 # 生成工程并构建 App 和测试包。$1 = always（每次都交给 xcodebuild 判断）| if-stale（上次构建之后源码没动就不碰 xcodebuild）。
 st_build() {
     local mode=$1 stamp=$ST_BUILD/.st-built

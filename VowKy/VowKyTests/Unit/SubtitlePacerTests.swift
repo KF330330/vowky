@@ -17,7 +17,7 @@ final class SubtitlePacerTests: XCTestCase {
         timeout: TimeInterval = 2,
         _ condition: @MainActor () -> Bool
     ) async {
-        let deadline = Date().addingTimeInterval(timeout)
+        let deadline = Date().addingTimeInterval(UnattendedRun.patience(timeout))
         while !condition() && Date() < deadline {
             try? await Task.sleep(nanoseconds: 20_000_000)
         }
