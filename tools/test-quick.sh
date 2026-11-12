@@ -33,9 +33,9 @@ st_fresh_home
 status=0
 for class in "$@"; do
     log=$ST_LOGS/quick-$(printf '%s' "$class" | tr / -).log
-    st_run_hostless "$class" >"$log" 2>&1 &
+    st_start_hostless "$log" "$class"
     stuck=0
-    st_wait $! "$log" 0 "$CLASS_SECONDS" || stuck=1
+    st_wait "$log" 0 "$CLASS_SECONDS" || stuck=1
 
     results=$(st_parse "$log")
     passed=$(printf '%s\n' "$results" | awk -F'\t' '$1 == "passed"' | wc -l | tr -d ' ')

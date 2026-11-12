@@ -5,7 +5,8 @@
 # 场景就是出图用例写出的图片名，同一场景每次出同名文件。给了不存在的场景名：退出非 0，并列出现有的场景。
 # 加一个场景：在某个 …ScreenshotTests 类里照 UpdateProgressScreenshotTests 的写法，把图写进环境变量 VOWKY_SCREENSHOT_DIR 指的目录。
 # 画的是窗口内容本身（不截屏），不用录屏授权。
-# 退出码：0 = 要的场景都出了；1 = 有场景没出（不存在，或出图用例挂了）；2 = 用法不对或构建不了。
+# 退出码：0 = 要的场景都出了，出图用例也都跑通；1 = 有场景没出，或有出图用例挂了、卡住（这时已出的图照样留在输出目录，
+#         但缺的、旧的分不清，这次的图不算数）；2 = 用法不对或构建不了。
 # 完整日志在 .st-build/st-logs/。隔离、环境、不留痕的约定见 tools/_test-common.sh。
 
 caller_dir=$PWD
@@ -40,9 +41,21 @@ st_fresh_home
 shots=$ST_HOME/shots
 mkdir -p "$shots"
 log=$ST_LOGS/ui-shots.log
-st_run_hosted "$classes" VOWKY_SCREENSHOT_DIR="$shots" >"$log" 2>&1 &
-st_wait $! "$log" 120 600 || echo "出图用例卡住，已停掉（${log}）"
-st_parse "$log" | awk -F'\t' '$1 == "failed" || $1 == "unfinished" { printf "出图用例挂了：%s：%s\n", $2, $3 }'
+st_start_hosted "$log" "$classes" VOWKY_SCREENSHOT_DIR="$shots"
+status=0
+if ! st_wait "$log" 120 600; then
+    status=1
+    echo "出图用例卡住，已停掉（${log}）"
+fi
+results=$(st_parse "$log")
+problems=$(printf '%s\n' "$results" | awk -F'\t' '$1 == "failed" || $1 == "unfinished" { printf "出图用例挂了：%s：%s\n", $2, $3 }')
+if [ -n "$problems" ]; then
+    status=1
+    printf '%s\n' "$problems"
+elif [ "$status" -eq 0 ] && [ "$(printf '%s\n' "$results" | awk -F'\t' '$1 == "total" { print $3 }')" != complete ]; then
+    status=1
+    echo "出图用例没跑完：测试进程中途退出（${log}）"
+fi
 
 available=$(cd "$shots" && ls | sed -n 's/\.png$//p')
 if [ $# -eq 0 ]; then
@@ -54,17 +67,18 @@ if [ $# -eq 0 ]; then
     fi
 fi
 
-status=0
+missing=0
 for scene in "$@"; do
     if [ -f "$shots/$scene.png" ]; then
         cp "$shots/$scene.png" "$out/$scene.png" || exit 2
         echo "出图：$out/$scene.png"
     else
-        status=1
+        missing=1
         echo "没有这个场景：$scene"
     fi
 done
-if [ "$status" -ne 0 ]; then
+if [ "$missing" -ne 0 ]; then
+    status=1
     echo "现有场景：$(printf '%s' "$available" | paste -sd' ' -)"
 fi
 exit $status

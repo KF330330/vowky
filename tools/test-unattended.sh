@@ -22,9 +22,9 @@ echo "构建通过，用时 $(($(date +%s) - started)) 秒"
 st_fresh_home
 full_log=$ST_LOGS/unattended-full.log
 started=$(date +%s)
-st_run_hosted All >"$full_log" 2>&1 &
+st_start_hosted "$full_log" All
 stalled=0
-st_wait $! "$full_log" "$STALL_SECONDS" 0 || stalled=1
+st_wait "$full_log" "$STALL_SECONDS" 0 || stalled=1
 
 results=$ST_LOGS/unattended-results.tsv
 st_parse "$full_log" >"$results"
@@ -41,8 +41,8 @@ if [ "$failed_count" -gt 0 ] && [ "$failed_count" -le "$RETRY_MAX" ]; then
     for t in $failed_first; do
         n=$((n + 1))
         retry_log=$ST_LOGS/unattended-retry-$n.log
-        st_run_hosted "$t" >"$retry_log" 2>&1 &
-        st_wait $! "$retry_log" 0 "$RETRY_SECONDS"
+        st_start_hosted "$retry_log" "$t"
+        st_wait "$retry_log" 0 "$RETRY_SECONDS"
         if [ "$(st_parse "$retry_log" | awk -F'\t' -v t="$t" '$2 == t { print $1 }')" = passed ]; then
             retry_passed="$retry_passed $t"
         fi

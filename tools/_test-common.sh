@@ -64,22 +64,25 @@ st_fresh_home() {
     mkdir -p "$ST_HOME"
 }
 
-# 测试进程的环境：只给 PATH、TMPDIR、指到 .st-home/ 的家目录和无人值守标记，调用方环境里别的变量不带进去。
-# NSUnbufferedIO 让 App 的打印不攒缓冲（Xcode 跑测试时也设），日志才按发生的先后排。追加的 NAME=value 跟在后面。
-st_env() {
-    if [ -n "${TMPDIR:-}" ]; then
-        env -i PATH="$PATH" TMPDIR="$TMPDIR" HOME="$ST_HOME" CFFIXED_USER_HOME="$ST_HOME" \
-            VOWKY_TEST_UNATTENDED=1 NSUnbufferedIO=YES "$@"
-    else
-        env -i PATH="$PATH" HOME="$ST_HOME" CFFIXED_USER_HOME="$ST_HOME" VOWKY_TEST_UNATTENDED=1 NSUnbufferedIO=YES "$@"
-    fi
+# 在后台起一个测试进程：输出写进 $1，进程号放进 ST_PID；其余参数 = 追加的环境变量（NAME=value）和要跑的命令。
+# 环境只给 PATH、TMPDIR、指到 .st-home/ 的家目录和无人值守标记，调用方环境里别的变量不带进去。
+# NSUnbufferedIO 让 App 的打印不攒缓冲（Xcode 跑测试时也设），日志才按发生的先后排。
+# env 直接换身成测试进程，中间不夹外壳：ST_PID 就是测试进程本身，卡住时 st_wait 才杀得到它。
+st_spawn() {
+    local log=$1
+    shift
+    local base=(PATH="$PATH" HOME="$ST_HOME" CFFIXED_USER_HOME="$ST_HOME" VOWKY_TEST_UNATTENDED=1 NSUnbufferedIO=YES)
+    [ -n "${TMPDIR:-}" ] && base+=(TMPDIR="$TMPDIR")
+    env -i "${base[@]}" "$@" >"$log" 2>&1 &
+    ST_PID=$!
 }
 
-# 直接启动 App、用 Xcode 自带的注入库把测试包带进去跑。$1 = 范围（All，或逗号分隔的「类」「类/用例」）；其余 = 追加的环境变量。
-st_run_hosted() {
-    local scope=$1
-    shift
-    st_env "$@" \
+# 直接启动 App、用 Xcode 自带的注入库把测试包带进去跑。
+# $1 = 日志，$2 = 范围（All，或逗号分隔的「类」「类/用例」），其余 = 追加的环境变量。
+st_start_hosted() {
+    local log=$1 scope=$2
+    shift 2
+    st_spawn "$log" "$@" \
         DYLD_LIBRARY_PATH="$ST_PLATFORM/usr/lib" \
         DYLD_FRAMEWORK_PATH="$ST_PLATFORM/Library/Frameworks:$ST_PLATFORM/Library/PrivateFrameworks" \
         DYLD_INSERT_LIBRARIES="$ST_APP/Contents/Frameworks/libXCTestBundleInject.dylib" \
@@ -88,18 +91,18 @@ st_run_hosted() {
         "$ST_APP/Contents/MacOS/VowKy" -XCTest "$scope"
 }
 
-# 不起 App：测试包链接着 App 的调试动态库，用 Xcode 自带的 xctest 工具直接加载。$1 = 范围。
-st_run_hostless() {
-    st_env \
+# 不起 App：测试包链接着 App 的调试动态库，用 Xcode 自带的 xctest 工具直接加载。$1 = 日志，$2 = 范围。
+st_start_hostless() {
+    st_spawn "$1" \
         DYLD_LIBRARY_PATH="$ST_APP/Contents/MacOS:$ST_PLATFORM/usr/lib" \
         DYLD_FRAMEWORK_PATH="$ST_APP/Contents/Frameworks:$ST_PLATFORM/Library/Frameworks:$ST_PLATFORM/Library/PrivateFrameworks" \
-        "$ST_PLATFORM/Library/Xcode/Agents/xctest" -XCTest "$1" "$ST_BUNDLE"
+        "$ST_PLATFORM/Library/Xcode/Agents/xctest" -XCTest "$2" "$ST_BUNDLE"
 }
 
-# 等后台进程跑完。$1 = 进程号，$2 = 它的日志，$3 = 日志连续多少秒不长算卡住（0 = 不看），$4 = 总共最多等多少秒（0 = 不限）。
-# 卡住或超时就杀掉，返回 1。
+# 等 ST_PID 跑完。$1 = 它的日志，$2 = 日志连续多少秒不长算卡住（0 = 不看），$3 = 总共最多等多少秒（0 = 不限）。
+# 卡住或超时就把它连同它起的辅助进程一起杀掉，返回 1。
 st_wait() {
-    local pid=$1 log=$2 idle_limit=$3 total_limit=$4 last=-1 idle=0 total=0 size
+    local log=$1 idle_limit=$2 total_limit=$3 pid=$ST_PID last=-1 idle=0 total=0 size children
     while kill -0 "$pid" 2>/dev/null; do
         sleep 1
         total=$((total + 1))
@@ -107,7 +110,10 @@ st_wait() {
         if [ "$size" = "$last" ]; then idle=$((idle + 1)); else idle=0; last=$size; fi
         if { [ "$idle_limit" -gt 0 ] && [ "$idle" -ge "$idle_limit" ]; } \
             || { [ "$total_limit" -gt 0 ] && [ "$total" -ge "$total_limit" ]; }; then
+            children=$(pgrep -P "$pid" 2>/dev/null)
             kill -9 "$pid" 2>/dev/null
+            # shellcheck disable=SC2086  # 进程号列表，按词拆开正是要的
+            [ -n "$children" ] && kill -9 $children 2>/dev/null
             wait "$pid" 2>/dev/null
             return 1
         fi
