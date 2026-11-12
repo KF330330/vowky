@@ -23,6 +23,8 @@ final class OnboardingWindowController {
     private var closeObserver: Any?
 
     func showWindow(appState: AppState) {
+        // 单测宿主不弹引导窗口（它的临时偏好里永远是「没走过引导」；理由见 TestHostSandbox）
+        guard !TestHostSandbox.isActive else { return }
         if let window = window, window.isVisible {
             window.makeKeyAndOrderFront(nil)
             NSApp.activate(ignoringOtherApps: true)
