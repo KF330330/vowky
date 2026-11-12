@@ -54,6 +54,10 @@ DEV_IDENTITY="${DEV_IDENTITY:-Apple Development}"
 # ——避免连带引入 generate_appcast 被任何探测逻辑捡到、覆盖手写双语 appcast。
 SPARKLE_TOOLS_DIR="${SPARKLE_TOOLS_DIR:-${HOME}/Library/Developer/VowKy/sparkle-tools-2.8.1}"
 BINARY_DELTA_BIN="${SPARKLE_TOOLS_DIR}/bin/BinaryDelta"
+# sign_update（给更新包、增量包、工具镜像清单盖 EdDSA 章）也取自这个目录，各脚本先找这里。
+# 原先靠 ~/Library/Developer/Sparkle/bin 下一条指向 Xcode 构建缓存的软链：Sparkle 改成仓库内的预编译包后
+# （2026-11-12），构建不再往缓存里放这个工具，缓存一清软链就断。
+SIGN_UPDATE_FIXED="${SPARKLE_TOOLS_DIR}/bin/sign_update"
 
 # ============================================================
 # 服务器

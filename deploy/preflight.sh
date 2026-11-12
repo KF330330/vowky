@@ -100,10 +100,10 @@ done
 # 8. Sparkle sign_update
 echo ""
 echo "[8/8] 检查 Sparkle 工具..."
-if command -v sign_update &>/dev/null || [ -x "/usr/local/bin/sign_update" ] || [ -x "${HOME}/Library/Developer/Sparkle/bin/sign_update" ]; then
+if [ -x "${SIGN_UPDATE_FIXED}" ] || command -v sign_update &>/dev/null || [ -x "/usr/local/bin/sign_update" ] || [ -x "${HOME}/Library/Developer/Sparkle/bin/sign_update" ]; then
     check_pass "sign_update 可用"
 else
-    check_warn "sign_update 未找到，自动更新签名将跳过 (brew install sparkle)"
+    check_fail "sign_update 未找到（先找的是 ${SIGN_UPDATE_FIXED}）：没法给更新包盖章，deploy 会在上传前停下"
 fi
 # delta 是 best-effort:工具缺失只降级为全量更新,不阻塞发版
 if [ -x "${BINARY_DELTA_BIN}" ]; then

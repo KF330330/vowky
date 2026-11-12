@@ -44,6 +44,7 @@ fi
 # ------------------------------------------------------------
 SIGN_UPDATE=""
 for candidate in \
+    "${SPARKLE_TOOLS_DIR:-${HOME}/Library/Developer/VowKy/sparkle-tools-2.8.1}/bin/sign_update" \
     "$(command -v sign_update 2>/dev/null || true)" \
     "/usr/local/bin/sign_update" \
     "${HOME}/Library/Developer/Sparkle/bin/sign_update" \

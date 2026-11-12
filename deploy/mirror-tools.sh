@@ -146,6 +146,7 @@ mkdir -p "$STAGE"
 
 SIGN_UPDATE=""
 for candidate in \
+    "${SIGN_UPDATE_FIXED}" \
     "$(command -v sign_update 2>/dev/null || true)" \
     "/usr/local/bin/sign_update" \
     "${HOME}/Library/Developer/Sparkle/bin/sign_update" \

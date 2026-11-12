@@ -227,6 +227,38 @@ done
 log_ok "Release notes（中英双语）: ${RELEASE_NOTES_PATH} + ${EN_RELEASE_NOTES_PATH}"
 
 # ============================================================
+# 1.5 给更新包盖 EdDSA 章（在第一次往远端写之前做完）
+# ============================================================
+# appcast 里没有 sparkle:edSignature 的更新，用户端的 Sparkle 会直接拒装。所以工具找不到、盖章失败都在这里停下，
+# 不再警告一句照发；这时还没往服务器和 GitHub 写过任何东西。
+SIGN_UPDATE_BIN=""
+for candidate in \
+    "${SIGN_UPDATE_FIXED}" \
+    "$(which sign_update 2>/dev/null || true)" \
+    "/usr/local/bin/sign_update" \
+    "${HOME}/Library/Developer/Sparkle/bin/sign_update" \
+    "$(find /Applications -name sign_update -maxdepth 5 2>/dev/null | head -1)" \
+    "$(find "${HOME}/Library/Developer" -name sign_update -maxdepth 5 2>/dev/null | head -1)"; do
+    if [ -n "$candidate" ] && [ -x "$candidate" ]; then
+        SIGN_UPDATE_BIN="$candidate"
+        break
+    fi
+done
+if [ -z "$SIGN_UPDATE_BIN" ]; then
+    log_error "未找到 Sparkle sign_update，没法给更新包盖章（先找的是 ${SIGN_UPDATE_FIXED}）"
+    log_error "把 Sparkle 官方分发包里的 bin/ 放到 ${SPARKLE_TOOLS_DIR}/bin/ 后重跑；什么都还没上传"
+    exit 1
+fi
+log_info "使用 Sparkle sign_update: ${SIGN_UPDATE_BIN}"
+# sign_update 输出格式: sparkle:edSignature="xxx" length="yyy"
+SPARKLE_SIGNATURE=$("${SIGN_UPDATE_BIN}" "${DMG_PATH}" 2>/dev/null || true)
+if [[ "$SPARKLE_SIGNATURE" != *'sparkle:edSignature="'* ]]; then
+    log_error "sign_update 没盖上章（多半是钥匙串里的 Sparkle 私钥没放行：弹框时点「始终允许」后重跑）；什么都还没上传"
+    exit 1
+fi
+log_ok "EdDSA 签名成功"
+
+# ============================================================
 # 2. 上传网站（替换下载链接为带版本号的文件名）
 # ============================================================
 log_info "上传网站到 ${SERVER}:${WEB_ROOT}/site/..."
@@ -271,44 +303,10 @@ PUB_DATE=$(date -u +"%a, %d %b %Y %H:%M:%S %z")
 DOWNLOAD_URL="https://github.com/KF330330/vowky/releases/download/v${VERSION}/${DMG_NAME}"
 GITHUB_RELEASES_URL="https://github.com/KF330330/vowky/releases/latest"
 
-# 尝试用 Sparkle sign_update 签名
-SPARKLE_SIGNATURE=""
-SIGN_UPDATE_BIN=""
-
-# 查找 sign_update 工具
-for candidate in \
-    "$(which sign_update 2>/dev/null || true)" \
-    "/usr/local/bin/sign_update" \
-    "${HOME}/Library/Developer/Sparkle/bin/sign_update" \
-    "$(find /Applications -name sign_update -maxdepth 5 2>/dev/null | head -1)" \
-    "$(find "${HOME}/Library/Developer" -name sign_update -maxdepth 5 2>/dev/null | head -1)"; do
-    if [ -n "$candidate" ] && [ -x "$candidate" ]; then
-        SIGN_UPDATE_BIN="$candidate"
-        break
-    fi
-done
-
-if [ -n "$SIGN_UPDATE_BIN" ]; then
-    log_info "使用 Sparkle sign_update: ${SIGN_UPDATE_BIN}"
-    SPARKLE_SIGNATURE=$("${SIGN_UPDATE_BIN}" "${DMG_PATH}" 2>/dev/null || true)
-    if [ -n "$SPARKLE_SIGNATURE" ]; then
-        log_ok "EdDSA 签名成功"
-    else
-        log_warn "sign_update 执行失败，跳过 EdDSA 签名"
-    fi
-else
-    log_warn "未找到 Sparkle sign_update 工具，跳过 EdDSA 签名"
-    log_warn "安装后运行: brew install sparkle"
-fi
-
-# 构建 sparkle:edSignature 属性
-EDDSA_ATTR=""
-if [ -n "$SPARKLE_SIGNATURE" ]; then
-    # sign_update 输出格式: sparkle:edSignature="xxx" length="yyy"
-    # 只提取 edSignature，length 已在模板中由 DMG_SIZE_BYTES 提供
-    EDDSA_SIG=$(echo "$SPARKLE_SIGNATURE" | grep -o 'sparkle:edSignature="[^"]*"')
-    EDDSA_ATTR=" ${EDDSA_SIG}"
-fi
+# 构建 sparkle:edSignature 属性（章在 1.5 盖好了）
+# 只提取 edSignature，length 已在模板中由 DMG_SIZE_BYTES 提供
+EDDSA_SIG=$(echo "$SPARKLE_SIGNATURE" | grep -o 'sparkle:edSignature="[^"]*"')
+EDDSA_ATTR=" ${EDDSA_SIG}"
 
 # ============================================================
 # 4.5 生成 delta 增量包(best-effort:任一环失败只降级为全量更新,绝不阻塞发版)
