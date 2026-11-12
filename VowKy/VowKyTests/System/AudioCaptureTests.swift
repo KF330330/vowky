@@ -9,6 +9,7 @@ final class AudioCaptureTests: XCTestCase {
     // MARK: - #57: AVAudioEngine 启动成功
 
     func test57_engineStart_noThrow() throws {
+        try UnattendedRun.skip("要麦克风授权（没授权时会弹系统授权框）")
         let recorder = AudioRecorder()
 
         do {
@@ -24,6 +25,7 @@ final class AudioCaptureTests: XCTestCase {
     // MARK: - #58: 录音 1 秒获得 ~16000 样本
 
     func test58_recording1Second_getSamples() throws {
+        try UnattendedRun.skip("要麦克风授权（没授权时会弹系统授权框）")
         let recorder = AudioRecorder()
 
         do {
@@ -51,6 +53,7 @@ final class AudioCaptureTests: XCTestCase {
     // MARK: - #59: 样本非全零
 
     func test59_samples_notAllZero() throws {
+        try UnattendedRun.skip("要麦克风授权（没授权时会弹系统授权框）")
         let recorder = AudioRecorder()
 
         do {
@@ -76,6 +79,7 @@ final class AudioCaptureTests: XCTestCase {
     // MARK: - #60: 停止后 engine 状态正确
 
     func test60_engineStop_cleanState() throws {
+        try UnattendedRun.skip("要麦克风授权（没授权时会弹系统授权框）")
         let recorder = AudioRecorder()
 
         do {

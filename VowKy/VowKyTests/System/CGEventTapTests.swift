@@ -8,7 +8,8 @@ final class CGEventTapTests: XCTestCase {
 
     // MARK: - #50: CGEvent tap 创建成功
 
-    func test50_tapCreation_returnsTrue() {
+    func test50_tapCreation_returnsTrue() throws {
+        try UnattendedRun.skip("要辅助功能授权（建全局按键监听）")
         let manager = HotkeyManager()
         let result = manager.start()
 
@@ -39,7 +40,8 @@ final class CGEventTapTests: XCTestCase {
 
     // MARK: - #52: Option+Space 事件被拦截
 
-    func test52_optionSpaceIntercepted() {
+    func test52_optionSpaceIntercepted() throws {
+        try UnattendedRun.skip("要辅助功能授权，还会向系统发一次真的 Option+Space")
         let manager = HotkeyManager()
         let started = manager.start()
         guard started else {

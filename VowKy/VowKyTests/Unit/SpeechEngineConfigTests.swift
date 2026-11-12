@@ -4,7 +4,7 @@ import XCTest
 final class SpeechEngineConfigTests: XCTestCase {
 
     private var defaults: UserDefaults!
-    private let suiteName = "vowky.tests.speechEngineConfig"
+    private let suiteName = TestHostSandbox.scratchSuiteName("vowky.tests.speechEngineConfig")
 
     override func setUp() {
         super.setUp()

@@ -25,7 +25,7 @@ final class RecordingTranscriptionViewModelTests: XCTestCase {
             permissionChecker: MockPermissionChecker()
         )
         // 自愈缝一律指向测试专用 defaults：节流时间戳与自动开录标记绝不写进用户真实偏好
-        selfHealSuiteName = "recording.vm.selfheal.test.\(UUID().uuidString)"
+        selfHealSuiteName = TestHostSandbox.scratchSuiteName("recording.vm.selfheal.test.\(UUID().uuidString)")
         selfHealDefaults = UserDefaults(suiteName: selfHealSuiteName)!
         appState.selfHealDefaults = selfHealDefaults
         appState.selfHealRelaunch = { XCTFail("未注入的重启不应发生") }

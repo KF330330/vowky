@@ -42,7 +42,7 @@ final class AudioSelfHealPolicyTests: XCTestCase {
     }
 
     func test08_saveLoadRoundTrip() throws {
-        let suite = "selfheal.policy.test.\(UUID().uuidString)"
+        let suite = TestHostSandbox.scratchSuiteName("selfheal.policy.test.\(UUID().uuidString)")
         let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
         defer { defaults.removePersistentDomain(forName: suite) }
 

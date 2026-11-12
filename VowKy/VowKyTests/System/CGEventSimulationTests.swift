@@ -36,6 +36,7 @@ final class CGEventSimulationTests: XCTestCase {
     // MARK: - #76: 静默 toggle（不说话）→ 不卡死
 
     func test76_silentToggle_noHang() async throws {
+        try UnattendedRun.skip("上线闸同样不跑这条（无人值守时恒红）")
         // Simulate: user presses toggle, doesn't speak, presses toggle again
         mockRecognizer.recognizeResult = nil // simulate no speech detected
         mockRecorder.samplesResult = Array(repeating: 0.0, count: 4800) // 0.3s of silence

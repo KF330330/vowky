@@ -25,7 +25,7 @@ final class AppStateSelfHealTests: XCTestCase {
             audioRecorder: mockRecorder,
             permissionChecker: mockPermission
         )
-        suiteName = "selfheal.test.\(UUID().uuidString)"
+        suiteName = TestHostSandbox.scratchSuiteName("selfheal.test.\(UUID().uuidString)")
         defaults = UserDefaults(suiteName: suiteName)!
         // 绝不碰真实 UserDefaults：节流时间戳会污染用户机器上的自愈状态
         appState.selfHealDefaults = defaults

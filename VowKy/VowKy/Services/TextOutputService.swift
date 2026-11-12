@@ -53,8 +53,17 @@ final class TextOutputService {
         for start in stride(from: 0, to: utf16.count, by: chunkSize) {
             let end = min(start + chunkSize, utf16.count)
             let (keyDown, keyUp) = Self.makeUnicodeKeyEvents(Array(utf16[start..<end]), source: source)
-            keyDown?.post(tap: .cghidEventTap)
-            keyUp?.post(tap: .cghidEventTap)
+            post(keyDown)
+            post(keyUp)
+        }
+    }
+
+    /// 合成按键的出口。单测宿主里只发给本进程，不进系统事件流（理由见 TestHostSandbox）；生产照旧。
+    private func post(_ event: CGEvent?) {
+        if TestHostSandbox.isActive {
+            event?.postToPid(ProcessInfo.processInfo.processIdentifier)
+        } else {
+            event?.post(tap: .cghidEventTap)
         }
     }
 
@@ -85,10 +94,10 @@ final class TextOutputService {
         let source = CGEventSource(stateID: .hidSystemState)
         let vDown = CGEvent(keyboardEventSource: source, virtualKey: 0x09, keyDown: true) // 'v' key
         vDown?.flags = .maskCommand
-        vDown?.post(tap: .cghidEventTap)
+        post(vDown)
         let vUp = CGEvent(keyboardEventSource: source, virtualKey: 0x09, keyDown: false)
         vUp?.flags = .maskCommand
-        vUp?.post(tap: .cghidEventTap)
+        post(vUp)
 
         // If keepInClipboard is true, skip restoring — let user paste again elsewhere
         guard !keepInClipboard else {

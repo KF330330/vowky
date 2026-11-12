@@ -13,7 +13,7 @@ final class UpdateReminderCoordinatorTests: XCTestCase {
 
     override func setUp() {
         super.setUp()
-        suiteName = "UpdateReminderCoordinatorTests-\(UUID().uuidString)"
+        suiteName = TestHostSandbox.scratchSuiteName("UpdateReminderCoordinatorTests-\(UUID().uuidString)")
         defaults = UserDefaults(suiteName: suiteName)
         clock = Date(timeIntervalSince1970: 1_700_000_000)
         coordinator = UpdateReminderCoordinator(defaults: defaults, now: { [unowned self] in clock })

@@ -10,7 +10,7 @@ final class RecordingAutoRestartStoreTests: XCTestCase {
 
     override func setUp() {
         super.setUp()
-        suiteName = "recording.autoRestart.test.\(UUID().uuidString)"
+        suiteName = TestHostSandbox.scratchSuiteName("recording.autoRestart.test.\(UUID().uuidString)")
         // 绝不碰真实 UserDefaults：标记会让用户下次启动自己开录
         defaults = UserDefaults(suiteName: suiteName)!
     }

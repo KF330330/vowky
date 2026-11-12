@@ -11,6 +11,7 @@ final class CGEventPasteTests: XCTestCase {
     // MARK: - #55: CGEvent insertText 文字出现
 
     func test55_cgEventInsert_textAppears() async throws {
+        try UnattendedRun.skip("要辅助功能授权，还要把测试窗口抢到前台")
         guard AXIsProcessTrusted() else {
             throw XCTSkip("Accessibility permission not granted")
         }

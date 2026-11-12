@@ -53,6 +53,11 @@ final class DictationEngineSelectionTests: XCTestCase {
         appState.handleHotkeyToggle() // idle → recording
         appState.handleHotkeyToggle() // recording → recognizing
         try await Task.sleep(nanoseconds: 100_000_000)
+        // 机器满载或降档时 100 毫秒不够识别链路走完：再等到状态离开 recognizing 为止，最多 10 秒
+        let deadline = Date().addingTimeInterval(10)
+        while appState.state == .recognizing, Date() < deadline {
+            try await Task.sleep(nanoseconds: 10_000_000)
+        }
     }
 
     func test01_analyzerSuccess_usesAnalyzerText_senseVoiceUntouched() async throws {

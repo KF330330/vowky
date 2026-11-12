@@ -90,6 +90,8 @@ targets:
         BUNDLE_LOADER: "$(TEST_HOST)"
         TEST_HOST: "$(BUILT_PRODUCTS_DIR)/VowKy.app/Contents/MacOS/VowKy"
         GENERATE_INFOPLIST_FILE: YES
+        # 测试包一加载就建这个类的实例（VowKyTests/Support/TestBundleBootstrap.swift）：装测试隔离、等宿主 App 启动完
+        INFOPLIST_KEY_NSPrincipalClass: VowKyTestBundleBootstrap
         CODE_SIGN_IDENTITY: "Apple Development"
         DEVELOPMENT_TEAM: "M7T6PJ8YJZ"
         SWIFT_OBJC_BRIDGING_HEADER: VowKy/SherpaOnnx/SherpaOnnx-Bridging-Header.h

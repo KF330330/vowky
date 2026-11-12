@@ -9,7 +9,7 @@ final class RecordingAudioSourceStoreTests: XCTestCase {
 
     override func setUp() {
         super.setUp()
-        suiteName = "com.vowky.tests.audioSource.\(UUID().uuidString)"
+        suiteName = TestHostSandbox.scratchSuiteName("com.vowky.tests.audioSource.\(UUID().uuidString)")
         defaults = UserDefaults(suiteName: suiteName)
     }
 
