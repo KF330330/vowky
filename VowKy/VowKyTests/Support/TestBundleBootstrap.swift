@@ -14,11 +14,11 @@ final class TestBundleBootstrap: NSObject, XCTestObservation {
 
     /// 等宿主 App 启动完再开跑。直接启动宿主并注入测试包时，用例会抢在 App 的启动任务（AppState.setup、语音辅助进程加载模型、
     /// 新手引导窗口）之前开始，主线程被启动工作占着，排在最前面、只等 100 毫秒的用例会挂。xcodebuild 拉起时连测试服务本身要几秒，碰不到。
-    /// 判据是语音辅助进程就绪（启动任务里最重的一步）；起不来也不干等，到上限照常开跑。
+    /// 判据是语音辅助进程就绪（启动任务里最重的一步）；上限 60 秒，和 App 自己等辅助进程握手的时限一样，到了照常开跑。
     func testBundleWillStart(_ testBundle: Bundle) {
         guard Bundle.main.bundleIdentifier == "com.vowky.app" else { return }   // 不起 App 的跑法没有宿主
         let started = Date()
-        let deadline = started.addingTimeInterval(120)
+        let deadline = started.addingTimeInterval(60)
         while !HelperTransport.shared.speechReady, Date() < deadline {
             RunLoop.main.run(mode: .default, before: Date().addingTimeInterval(0.05))
         }

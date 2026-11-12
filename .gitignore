@@ -7,12 +7,12 @@ deploy/build/
 VowKy/VowKy.xcodeproj/
 VowKy/build/
 DerivedData/
-
-# tools/test-*.sh、tools/ui-shots.sh 的构建目录与临时家目录（都在副本内，测完副本保持干净）
-.st-build/
-.st-home/
 *.xcuserstate
 *.xcuserdatad/
+
+# tools/ 下测试脚本的构建目录与临时家目录（都在工作副本内，测完副本是干净的）
+.st-build/
+.st-home/
 
 # macOS
 .DS_Store
