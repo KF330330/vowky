@@ -23,6 +23,19 @@ final class RecordingTranscriptComposerTests: XCTestCase {
         }
     }
 
+    /// 按 VM 极速引擎路径（makeAnalyzerOutcome）的构造口径：joinsInline = !afterNewline，首块 afterNewline 恒 false
+    private func fastRuns(_ items: [(TimeInterval, String, Bool)]) -> [TranscriptTimedBlock] {
+        items.map { start, text, afterNewline in
+            TranscriptTimedBlock(
+                start: start,
+                text: text,
+                speakerLabel: nil,
+                startsParagraph: false,
+                joinsInline: !afterNewline
+            )
+        }
+    }
+
     private func image(
         _ sequence: Int,
         anchor: TimeInterval,
@@ -195,5 +208,59 @@ final class RecordingTranscriptComposerTests: XCTestCase {
             "整稿"
         )
         XCTAssertEqual(RecordingTranscriptComposer.referenceLabel(for: first), "img-01")
+    }
+
+    /// 快速引擎一段录音切成多句：图片各落在自己的时间点，不堆到文末。
+    /// 开口前插的图在最前；同段两句之间插图，图后那句另起一段，再往后的同段句子照旧行内相连；
+    /// 锚点恰等于某句开始 → 放那句前面；原有的段落换行照旧是单个换行。
+    func test11_fastEngineRuns_imagesLandAtTheirOwnTimes_laterRunsRejoinInline() {
+        let runs: [(TimeInterval, String, Bool)] = [
+            (1.2, "大家好，", false),
+            (3.0, "今天讲两件事。", false),
+            (8.0, "第一件是发版，", false),
+            (11.0, "定在下周。", false),
+            (15.0, "第二件是招聘。", true),
+            (20.0, "就这些。", false),
+            (24.0, "散会。", true),
+        ]
+        let blocks = fastRuns(runs)
+        // 构造口径对得上生产：无图时 == 极速引擎终稿（TimedTranscript.joined 拼回的整稿）
+        let engineText = TimedTranscript.joined(runs.map {
+            TimedTranscriptBlock(start: $0.0, text: $0.1, afterNewline: $0.2)
+        })
+        XCTAssertEqual(engineText, "大家好，今天讲两件事。第一件是发版，定在下周。\n第二件是招聘。就这些。\n散会。")
+        XCTAssertEqual(RecordingTranscriptComposer.compose(blocks: blocks, images: [], textURL: textURL), engineText)
+
+        let beforeSpeech = image(1, anchor: 0.5)  // 早于首句 1.2 s
+        let midParagraph = image(2, anchor: 5)    // 「今天讲两件事。」(3 s) 之后、「第一件是发版，」(8 s) 之前
+        let atRunStart = image(3, anchor: 15)     // 恰等于「第二件是招聘。」的开始
+        XCTAssertEqual(
+            RecordingTranscriptComposer.compose(
+                blocks: blocks, images: [atRunStart, beforeSpeech, midParagraph], textURL: textURL
+            ),
+            "\(markdown(beforeSpeech))\n\n大家好，今天讲两件事。"
+                + "\n\n\(markdown(midParagraph))\n\n第一件是发版，定在下周。"
+                + "\n\n\(markdown(atRunStart))\n\n第二件是招聘。就这些。\n散会。"
+        )
+    }
+
+    /// 分离稿两头与同锚点：锚点等于首块开始 → 图在最前、开头不多空行、首块照带标签；
+    /// 换人处同锚点两张图按 sequence 排、各占一段，图后的人带标签；锚点晚于末块 → 图在文末、结尾不多空行。
+    func test12_diarized_imagesAtBothEnds_sameAnchorPairAtSpeakerChange() {
+        let blocks = diarized([(0, 1, "甲一"), (4, 1, "甲二"), (9, 2, "乙一")])
+        let atFirstStart = image(1, anchor: 0)
+        let pairFirst = image(2, anchor: 6)
+        let pairSecond = image(3, anchor: 6)
+        let afterLast = image(4, anchor: 12)
+        let speaker1 = LL("diarization.speakerLabel", 1)
+        let speaker2 = LL("diarization.speakerLabel", 2)
+        XCTAssertEqual(
+            RecordingTranscriptComposer.compose(
+                blocks: blocks, images: [afterLast, pairSecond, atFirstStart, pairFirst], textURL: textURL
+            ),
+            "\(markdown(atFirstStart))\n\n\(speaker1)甲一\n甲二"
+                + "\n\n\(markdown(pairFirst))\n\n\(markdown(pairSecond))"
+                + "\n\n\(speaker2)乙一\n\n\(markdown(afterLast))"
+        )
     }
 }
