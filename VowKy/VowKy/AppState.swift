@@ -234,6 +234,7 @@ final class AppState: ObservableObject {
 
         // 4. Create text output service
         textOutputService = TextOutputService()
+        startRemoteInsertReceiver()
 
         // 5. Wire hotkey manager (skip during onboarding to avoid system dialog)
         if !skipHotkey {
@@ -244,6 +245,26 @@ final class AppState: ObservableObject {
         #endif
         CrashLogger.log("[AppState] setup() complete")
         print("[VowKy][AppState] setup() complete, skipHotkey: \(skipHotkey)")
+    }
+
+    /// 接收别的 Mac 经 ssh 交过来的听写结果，在本机打到光标处（见 `RemoteInsert`）。
+    /// 偏好里没打开接收就不理（每次收到时现读，改偏好不用重启）；日志只记字数。
+    private func startRemoteInsertReceiver() {
+        DistributedNotificationCenter.default().addObserver(
+            forName: RemoteInsert.notificationName, object: nil, queue: .main
+        ) { [weak self] note in
+            MainActor.assumeIsolated {
+                guard let self else { return }
+                guard RemoteInsert.isReceiveEnabled() else {
+                    CrashLogger.log("[RemoteInsert] received but receiving is off, ignored")
+                    return
+                }
+                guard let text = note.userInfo?["text"] as? String, !text.isEmpty else { return }
+                CrashLogger.log("[RemoteInsert] received \(text.count) chars")
+                let service = self.textOutputService ?? TextOutputService()
+                Task { @MainActor in await service.insertText(text) }
+            }
+        }
     }
 
     #if DEBUG
@@ -297,6 +318,25 @@ final class AppState: ObservableObject {
                 FileTranscriptionWindowController.shared.showWindow(appState: self)
             }
         }
+        // 听写：toggle 等同按一次听写快捷键（开始/停止）；insertText 把 userInfo["text"] 按真实出字路径打到当前前台程序。
+        // 供脚本化验证出字（如隔着屏幕共享落到远端光标处），不用合成快捷键。
+        center.addObserver(
+            forName: Notification.Name("com.vowky.debug.dictation.toggle"),
+            object: nil, queue: .main
+        ) { [weak self] _ in
+            MainActor.assumeIsolated { self?.handleHotkeyToggle() }
+        }
+        center.addObserver(
+            forName: Notification.Name("com.vowky.debug.insertText"),
+            object: nil, queue: .main
+        ) { [weak self] note in
+            MainActor.assumeIsolated {
+                guard let self, let text = note.userInfo?["text"] as? String else { return }
+                let service = self.textOutputService ?? TextOutputService()
+                Task { @MainActor in await service.insertText(text) }
+            }
+        }
+
         center.addObserver(
             forName: Notification.Name("com.vowky.debug.fileTranscription.addURL"),
             object: nil, queue: .main

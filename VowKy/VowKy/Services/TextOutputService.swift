@@ -4,7 +4,22 @@ import AppKit
 
 final class TextOutputService {
 
-    /// Insert text at the current cursor position.
+    /// 出字方式，按前台程序选（见 `strategy(bundleId:isElectron:)`）。
+    enum Strategy: Equatable {
+        /// 原生 App：CGEvent 合成 Unicode 按键，不碰剪贴板。
+        case typing
+        /// Electron/Chromium：剪贴板 + ⌘V（合成 Unicode 按键在 Chromium 里会重字）。
+        case clipboardPaste
+        /// 远程桌面查看器：字交给远端那台 Mac 打（见 `RemoteInsert`）。
+        case remote
+    }
+
+    static func strategy(bundleId: String?, isElectron: Bool) -> Strategy {
+        if let bundleId, RemoteInsert.viewerBundleIDs.contains(bundleId) { return .remote }
+        return isElectron ? .clipboardPaste : .typing
+    }
+
+    /// Insert text at the current cursor position（出字方式见 `Strategy`）.
     /// Uses clipboard paste for Electron apps (CGEvent causes duplication in Chromium),
     /// and CGEvent keyboard simulation for native macOS apps.
     /// CGEvent 分支先等用户松开停止快捷键的修饰键（最多 0.5 s），防止合成按键继承 ⌘ 变成「a」。
@@ -14,9 +29,12 @@ final class TextOutputService {
         let appName = frontApp?.localizedName ?? "unknown"
         let bundleId = frontApp?.bundleIdentifier ?? "unknown"
         let isElectron = isFrontmostElectron()
-        CrashLogger.log("[TextOutput] insertText: copyToClipboard=\(copyToClipboard), app=\(appName)(\(bundleId)), isElectron=\(isElectron)")
+        let strategy = Self.strategy(bundleId: frontApp?.bundleIdentifier, isElectron: isElectron)
+        CrashLogger.log("[TextOutput] insertText: copyToClipboard=\(copyToClipboard), app=\(appName)(\(bundleId)), isElectron=\(isElectron), strategy=\(strategy)")
         print("[VowKy][TextOutput] insertText() called with: \(text), copyToClipboard: \(copyToClipboard)")
-        if isElectron {
+        if strategy == .remote {
+            await insertRemotely(text, copyToClipboard: copyToClipboard)
+        } else if strategy == .clipboardPaste {
             print("[VowKy][TextOutput] Electron app detected, using clipboard strategy")
             insertViaClipboard(text, keepInClipboard: copyToClipboard)
         } else {
@@ -34,6 +52,27 @@ final class TextOutputService {
     }
 
     // MARK: - Private
+
+    /// 交给远端 Mac 打；没配主机或都没送到，就把字放进本机剪贴板、提示音一声，用户手按 ⌘V
+    /// （真按键时屏幕共享会先把本机剪贴板送到远端再粘贴）。这一路不还原剪贴板。
+    @MainActor
+    private func insertRemotely(_ text: String, copyToClipboard: Bool) async {
+        let hosts = RemoteInsert.configuredHosts()
+        if !hosts.isEmpty, let host = await RemoteInsert.send(text, hosts: hosts) {
+            CrashLogger.log("[TextOutput] remote: sent via \(host)")
+            if copyToClipboard {
+                let pb = NSPasteboard.general
+                pb.clearContents()
+                pb.setString(text, forType: .string)
+            }
+            return
+        }
+        let pb = NSPasteboard.general
+        pb.clearContents()
+        pb.setString(text, forType: .string)
+        NSSound.beep()
+        CrashLogger.log("[TextOutput] remote: \(hosts.isEmpty ? "no host configured" : "send failed"), text left in clipboard for manual ⌘V")
+    }
 
     /// Detect if the frontmost app is an Electron app by checking for Electron Framework.
     private func isFrontmostElectron() -> Bool {
