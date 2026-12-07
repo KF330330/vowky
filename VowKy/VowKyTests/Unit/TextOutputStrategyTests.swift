@@ -27,6 +27,102 @@ final class TextOutputStrategyTests: XCTestCase {
         XCTAssertEqual(TextOutputService.strategy(bundleId: nil, isElectron: false), .typing)
     }
 
+    // MARK: - UU 远程：只有远控画面算远程
+
+    private let uu = "com.netease.uuremote"
+    private let window = CGSize(width: 1512, height: 1010)
+
+    private func probe(_ role: String?, subrole: String? = nil, size: CGSize? = nil, axError: Int32? = nil) -> RemoteInsert.FocusProbe {
+        RemoteInsert.FocusProbe(role: role, subrole: subrole, identifier: nil, size: size,
+                                windowRole: "AXWindow", windowSubrole: "AXStandardWindow",
+                                windowIdentifier: nil, windowSize: window, axError: axError)
+    }
+
+    func testUU_remoteCanvas_goesRemote() {
+        let canvas = probe("AXGroup", size: CGSize(width: 1512, height: 982))
+        XCTAssertEqual(TextOutputService.strategy(bundleId: uu, isElectron: false, focus: canvas), .remote)
+    }
+
+    func testUU_ownTabOrButton_goesRemote() {
+        XCTAssertEqual(TextOutputService.strategy(bundleId: uu, isElectron: false, focus: probe("AXButton", size: CGSize(width: 90, height: 24))), .remote)
+        XCTAssertEqual(TextOutputService.strategy(bundleId: uu, isElectron: false, focus: probe("AXWindow", size: window)), .remote)
+    }
+
+    /// 远控视图为接输入法把自己报成文本区、但铺满窗口：仍是远控画面。
+    func testUU_textAreaFillingWindow_goesRemote() {
+        let canvas = probe("AXTextArea", size: CGSize(width: 1512, height: 982))
+        XCTAssertEqual(TextOutputService.strategy(bundleId: uu, isElectron: false, focus: canvas), .remote)
+    }
+
+    func testUU_ownSearchField_typesLocally() {
+        let search = probe("AXTextField", subrole: "AXSearchField", size: CGSize(width: 240, height: 28))
+        XCTAssertEqual(TextOutputService.strategy(bundleId: uu, isElectron: false, focus: search), .typing)
+    }
+
+    func testUU_ownPasswordField_typesLocally() {
+        let secure = probe("AXTextField", subrole: "AXSecureTextField", size: CGSize(width: 280, height: 32))
+        XCTAssertEqual(TextOutputService.strategy(bundleId: uu, isElectron: false, focus: secure), .typing)
+    }
+
+    /// 尺寸读不到时只按角色：本机输入框照旧本机出字。
+    func testUU_textFieldWithoutSize_typesLocally() {
+        XCTAssertEqual(TextOutputService.strategy(bundleId: uu, isElectron: false, focus: probe("AXTextField")), .typing)
+        XCTAssertEqual(TextOutputService.strategy(bundleId: uu, isElectron: false, focus: probe("AXComboBox")), .typing)
+    }
+
+    func testUU_ownTextField_respectsElectronFlag() {
+        let field = probe("AXTextField", size: CGSize(width: 240, height: 28))
+        XCTAssertEqual(TextOutputService.strategy(bundleId: uu, isElectron: true, focus: field), .clipboardPaste)
+    }
+
+    /// 读不到焦点（没权限、对方没回应、没传探测结果）一律按远控画面。
+    func testUU_focusUnreadable_goesRemote() {
+        XCTAssertEqual(TextOutputService.strategy(bundleId: uu, isElectron: false, focus: nil), .remote)
+        XCTAssertEqual(TextOutputService.strategy(bundleId: uu, isElectron: false), .remote)
+        XCTAssertEqual(TextOutputService.strategy(bundleId: uu, isElectron: false, focus: probe("AXTextField", axError: -25204)), .remote)
+        XCTAssertEqual(TextOutputService.strategy(bundleId: uu, isElectron: false, focus: probe(nil)), .remote)
+    }
+
+    /// 苹果屏幕共享不看焦点，照旧整个走远端。
+    func testScreenSharing_ignoresFocus() {
+        let field = probe("AXTextField", subrole: "AXSearchField", size: CGSize(width: 240, height: 28))
+        XCTAssertEqual(TextOutputService.strategy(bundleId: "com.apple.ScreenSharing", isElectron: false, focus: field), .remote)
+    }
+
+    /// 别的程序不看焦点，焦点探测结果不改变它们的出字方式。
+    func testOtherApps_ignoreFocus() {
+        let canvas = probe("AXGroup", size: window)
+        XCTAssertEqual(TextOutputService.strategy(bundleId: "com.apple.TextEdit", isElectron: false, focus: canvas), .typing)
+        XCTAssertEqual(TextOutputService.strategy(bundleId: "com.muxvo.app", isElectron: true, focus: canvas), .clipboardPaste)
+    }
+
+    func testIsViewer() {
+        XCTAssertTrue(RemoteInsert.isViewer("com.apple.ScreenSharing"))
+        XCTAssertTrue(RemoteInsert.isViewer(uu))
+        XCTAssertFalse(RemoteInsert.isViewer("com.apple.TextEdit"))
+        XCTAssertFalse(RemoteInsert.isViewer(nil))
+    }
+
+    // MARK: - 判定留证据的日志行
+
+    func testGateLog_uuRecordsStructureAndDecision() {
+        let p = RemoteInsert.FocusProbe(role: "AXTextField", subrole: "AXSearchField", identifier: "searchBox",
+                                        size: CGSize(width: 240, height: 28), windowRole: "AXWindow",
+                                        windowSubrole: "AXStandardWindow", windowIdentifier: nil,
+                                        windowSize: window, axError: nil)
+        let line = RemoteInsert.gateLogLine(bundleId: uu, focus: p, strategy: "typing")
+        XCTAssertEqual(line, "[TextOutput] viewerGate: app=com.netease.uuremote rule=focus role=AXTextField subrole=AXSearchField id=searchBox size=240x28 win=AXWindow/AXStandardWindow winId=- winSize=1512x1010 axErr=- remoteView=false -> typing")
+    }
+
+    func testGateLog_uuUnreadableAndScreenSharing() {
+        XCTAssertEqual(RemoteInsert.gateLogLine(bundleId: uu, focus: nil, strategy: "remote"),
+                       "[TextOutput] viewerGate: app=com.netease.uuremote rule=focus focus=none -> remote")
+        XCTAssertTrue(RemoteInsert.gateLogLine(bundleId: uu, focus: probe(nil, axError: -25204), strategy: "remote")
+            .contains("axErr=-25204 remoteView=true -> remote"))
+        XCTAssertEqual(RemoteInsert.gateLogLine(bundleId: "com.apple.ScreenSharing", focus: nil, strategy: "remote"),
+                       "[TextOutput] viewerGate: app=com.apple.ScreenSharing rule=bundle -> remote")
+    }
+
     // MARK: - 设置
 
     private func suite() -> UserDefaults {

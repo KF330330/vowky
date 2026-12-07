@@ -4,18 +4,22 @@ import AppKit
 
 final class TextOutputService {
 
-    /// 出字方式，按前台程序选（见 `strategy(bundleId:isElectron:)`）。
+    /// 出字方式，按前台程序选（见 `strategy(bundleId:isElectron:focus:)`）。
     enum Strategy: Equatable {
         /// 原生 App：CGEvent 合成 Unicode 按键，不碰剪贴板。
         case typing
         /// Electron/Chromium：剪贴板 + ⌘V（合成 Unicode 按键在 Chromium 里会重字）。
         case clipboardPaste
-        /// 远程桌面查看器：字交给远端那台 Mac 打（见 `RemoteInsert`）。
+        /// 远程桌面查看器（UU 远程只算焦点在远控画面时）：字交给远端那台 Mac 打（见 `RemoteInsert`）。
         case remote
     }
 
-    static func strategy(bundleId: String?, isElectron: Bool) -> Strategy {
-        if let bundleId, RemoteInsert.viewerBundleIDs.contains(bundleId) { return .remote }
+    /// `focus`：前台键盘焦点元素的结构特征，只对 UU 远程这类「只有远控画面才算远程」的查看器有用（见 `RemoteInsert.isRemoteView`）。
+    static func strategy(bundleId: String?, isElectron: Bool, focus: RemoteInsert.FocusProbe? = nil) -> Strategy {
+        if let bundleId {
+            if RemoteInsert.viewerBundleIDs.contains(bundleId) { return .remote }
+            if RemoteInsert.focusGatedViewerBundleIDs.contains(bundleId), RemoteInsert.isRemoteView(focus) { return .remote }
+        }
         return isElectron ? .clipboardPaste : .typing
     }
 
@@ -29,8 +33,15 @@ final class TextOutputService {
         let appName = frontApp?.localizedName ?? "unknown"
         let bundleId = frontApp?.bundleIdentifier ?? "unknown"
         let isElectron = isFrontmostElectron()
-        let strategy = Self.strategy(bundleId: frontApp?.bundleIdentifier, isElectron: isElectron)
+        var focus: RemoteInsert.FocusProbe?
+        if let frontApp, RemoteInsert.focusGatedViewerBundleIDs.contains(bundleId) {
+            focus = RemoteInsert.probeFocus(pid: frontApp.processIdentifier)
+        }
+        let strategy = Self.strategy(bundleId: frontApp?.bundleIdentifier, isElectron: isElectron, focus: focus)
         CrashLogger.log("[TextOutput] insertText: copyToClipboard=\(copyToClipboard), app=\(appName)(\(bundleId)), isElectron=\(isElectron), strategy=\(strategy)")
+        if RemoteInsert.isViewer(frontApp?.bundleIdentifier) {
+            CrashLogger.log(RemoteInsert.gateLogLine(bundleId: bundleId, focus: focus, strategy: "\(strategy)"))
+        }
         print("[VowKy][TextOutput] insertText() called with: \(text), copyToClipboard: \(copyToClipboard)")
         if strategy == .remote {
             await insertRemotely(text, copyToClipboard: copyToClipboard)

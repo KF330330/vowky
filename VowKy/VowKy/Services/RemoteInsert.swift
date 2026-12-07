@@ -1,5 +1,6 @@
 import Foundation
 import AppKit
+import ApplicationServices
 
 /// 隔着远程桌面听写：把识别出的字交给远端那台 Mac 上的 VowKy，由它在远端本机打到光标处。
 ///
@@ -19,6 +20,113 @@ enum RemoteInsert {
 
     /// 远程桌面查看器：前台是它们时，字要落在远端那台电脑的光标处。
     static let viewerBundleIDs: Set<String> = ["com.apple.ScreenSharing"]
+
+    /// 只有键盘焦点在「远控画面」上才算远程的查看器（网易 UU 远程）。它的设备列表、设置页和远控窗口同属一个进程，
+    /// 在那些它自己的界面里听写照旧本机出字。怎么分见 `isRemoteView(_:)`。
+    /// 合成按键打进 UU 的远控画面不会被转发到远端（2026-12-07 MacBook 实测：strategy=typing 时字没到 Studio）。
+    static let focusGatedViewerBundleIDs: Set<String> = ["com.netease.uuremote"]
+
+    static func isViewer(_ bundleId: String?) -> Bool {
+        guard let bundleId else { return false }
+        return viewerBundleIDs.contains(bundleId) || focusGatedViewerBundleIDs.contains(bundleId)
+    }
+
+    /// 前台查看器里键盘焦点元素的结构特征：只有角色、子角色、标识、尺寸，不读任何文字内容（值、标题、说明都不读）。
+    struct FocusProbe: Equatable {
+        var role: String?
+        var subrole: String?
+        var identifier: String?
+        var size: CGSize?
+        var windowRole: String?
+        var windowSubrole: String?
+        var windowIdentifier: String?
+        var windowSize: CGSize?
+        /// 读焦点元素失败时的辅助功能错误码（没权限、对方不回应等）；读到了为 nil。
+        var axError: Int32?
+    }
+
+    /// 本机文字输入框的角色／子角色（文本框、文本区、组合框、搜索框、密码框）。
+    static let localTextInputRoles: Set<String> = ["AXTextField", "AXTextArea", "AXComboBox", "AXSearchField"]
+    static let localTextInputSubroles: Set<String> = ["AXSearchField", "AXSecureTextField"]
+
+    /// 焦点在不在远控画面上（UU 远程这类查看器用）。
+    ///
+    /// 判法：焦点是本机文字输入框、且没铺满所在窗口（不到窗口面积一半）→ 它自己的界面（设备列表的搜索框、登录和设置页的输入框），
+    /// 本机出字；其余（远控画面的绘制视图、自绘页签、按钮、窗口本身）→ 远控画面，走远端。
+    /// - 为什么看焦点元素、不看窗口：设备列表窗口和远控窗口同属一个进程，系统窗口清单里标题都是空串，窗口层面分不出；
+    ///   而在它自己的界面里，听写只有焦点在输入框时才有去处，所以「焦点是不是本机输入框」正好就是要的分界。
+    /// - 为什么铺满窗口的输入框也算远控画面：远控视图为了接中文输入法，可能把自己报成文本区，但它占满整个窗口，本机输入框不会。
+    /// - 读不到焦点（没辅助功能权限、对方没回应）按远控画面算：用户在 UU 里听写绝大多数是对着远端；判错到远端，
+    ///   字只是出在远端当前光标处（VowKy 不替用户按回车）；判错到本机，合成按键进了远控画面不被转发，字就丢了。
+    static func isRemoteView(_ focus: FocusProbe?) -> Bool {
+        guard let focus, focus.axError == nil, let role = focus.role else { return true }
+        let isTextInput = localTextInputRoles.contains(role)
+            || localTextInputSubroles.contains(focus.subrole ?? "")
+        guard isTextInput else { return true }
+        if let s = focus.size, let w = focus.windowSize, w.width > 0, w.height > 0,
+           s.width * s.height >= w.width * w.height * 0.5 {
+            return true
+        }
+        return false
+    }
+
+    /// 读前台程序的键盘焦点元素（辅助功能接口）。每次读最多等 0.25 秒，对方卡住也不拖住出字。
+    static func probeFocus(pid: pid_t) -> FocusProbe {
+        let app = AXUIElementCreateApplication(pid)
+        AXUIElementSetMessagingTimeout(app, 0.25)
+        var ref: CFTypeRef?
+        let err = AXUIElementCopyAttributeValue(app, kAXFocusedUIElementAttribute as CFString, &ref)
+        guard err == .success, let ref, CFGetTypeID(ref) == AXUIElementGetTypeID() else {
+            return FocusProbe(axError: err == .success ? AXError.noValue.rawValue : err.rawValue)
+        }
+        let el = ref as! AXUIElement
+        AXUIElementSetMessagingTimeout(el, 0.25)
+        var probe = FocusProbe(role: axString(el, kAXRoleAttribute),
+                               subrole: axString(el, kAXSubroleAttribute),
+                               identifier: axString(el, kAXIdentifierAttribute),
+                               size: axSize(el))
+        var winRef: CFTypeRef?
+        if AXUIElementCopyAttributeValue(el, kAXWindowAttribute as CFString, &winRef) == .success,
+           let winRef, CFGetTypeID(winRef) == AXUIElementGetTypeID() {
+            let win = winRef as! AXUIElement
+            AXUIElementSetMessagingTimeout(win, 0.25)
+            probe.windowRole = axString(win, kAXRoleAttribute)
+            probe.windowSubrole = axString(win, kAXSubroleAttribute)
+            probe.windowIdentifier = axString(win, kAXIdentifierAttribute)
+            probe.windowSize = axSize(win)
+        }
+        return probe
+    }
+
+    private static func axString(_ el: AXUIElement, _ attr: String) -> String? {
+        var v: CFTypeRef?
+        guard AXUIElementCopyAttributeValue(el, attr as CFString, &v) == .success else { return nil }
+        return v as? String
+    }
+
+    private static func axSize(_ el: AXUIElement) -> CGSize? {
+        var v: CFTypeRef?
+        guard AXUIElementCopyAttributeValue(el, kAXSizeAttribute as CFString, &v) == .success,
+              let v, CFGetTypeID(v) == AXValueGetTypeID() else { return nil }
+        var size = CGSize.zero
+        guard AXValueGetValue(v as! AXValue, .cgSize, &size) else { return nil }
+        return size
+    }
+
+    /// 出字判定留证据的那一行：只记结构特征和结论，不记用户的字和窗口里的文本。
+    static func gateLogLine(bundleId: String, focus: FocusProbe?, strategy: String) -> String {
+        func s(_ v: String?) -> String { (v?.isEmpty == false) ? v! : "-" }
+        func sz(_ v: CGSize?) -> String { v.map { "\(Int($0.width))x\(Int($0.height))" } ?? "-" }
+        guard focusGatedViewerBundleIDs.contains(bundleId) else {
+            return "[TextOutput] viewerGate: app=\(bundleId) rule=bundle -> \(strategy)"
+        }
+        guard let f = focus else {
+            return "[TextOutput] viewerGate: app=\(bundleId) rule=focus focus=none -> \(strategy)"
+        }
+        return "[TextOutput] viewerGate: app=\(bundleId) rule=focus role=\(s(f.role)) subrole=\(s(f.subrole)) id=\(s(f.identifier)) size=\(sz(f.size))"
+            + " win=\(s(f.windowRole))/\(s(f.windowSubrole)) winId=\(s(f.windowIdentifier)) winSize=\(sz(f.windowSize))"
+            + " axErr=\(f.axError.map { "\($0)" } ?? "-") remoteView=\(isRemoteView(f)) -> \(strategy)"
+    }
 
     /// 每台主机最多等这么久（连不上、远端卡住都算失败，换下一台）。
     static let perHostTimeout: TimeInterval = 8
