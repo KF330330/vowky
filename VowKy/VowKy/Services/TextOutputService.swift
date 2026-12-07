@@ -10,11 +10,11 @@ final class TextOutputService {
         case typing
         /// Electron/Chromium：剪贴板 + ⌘V（合成 Unicode 按键在 Chromium 里会重字）。
         case clipboardPaste
-        /// 远程桌面查看器（UU 远程只算焦点在远控画面时）：字交给远端那台 Mac 打（见 `RemoteInsert`）。
+        /// 远程桌面查看器（UU 远程、RustDesk 只算焦点在远控画面时）：字交给远端那台 Mac 打（见 `RemoteInsert`）。
         case remote
     }
 
-    /// `focus`：前台键盘焦点元素的结构特征，只对 UU 远程这类「只有远控画面才算远程」的查看器有用（见 `RemoteInsert.isRemoteView`）。
+    /// `focus`：前台键盘焦点元素的结构特征，只对 UU 远程、RustDesk 这类「只有远控画面才算远程」的查看器有用（见 `RemoteInsert.isRemoteView`）。
     static func strategy(bundleId: String?, isElectron: Bool, focus: RemoteInsert.FocusProbe? = nil) -> Strategy {
         if let bundleId {
             if RemoteInsert.viewerBundleIDs.contains(bundleId) { return .remote }

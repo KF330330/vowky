@@ -21,10 +21,11 @@ enum RemoteInsert {
     /// 远程桌面查看器：前台是它们时，字要落在远端那台电脑的光标处。
     static let viewerBundleIDs: Set<String> = ["com.apple.ScreenSharing"]
 
-    /// 只有键盘焦点在「远控画面」上才算远程的查看器（网易 UU 远程）。它的设备列表、设置页和远控窗口同属一个进程，
-    /// 在那些它自己的界面里听写照旧本机出字。怎么分见 `isRemoteView(_:)`。
-    /// 合成按键打进 UU 的远控画面不会被转发到远端（2026-12-07 MacBook 实测：strategy=typing 时字没到 Studio）。
-    static let focusGatedViewerBundleIDs: Set<String> = ["com.netease.uuremote"]
+    /// 只有键盘焦点在「远控画面」上才算远程的查看器（网易 UU 远程、RustDesk）。它们的设备列表、设置页和远控窗口
+    /// 用的是同一个程序，在那些它自己的界面里听写照旧本机出字。怎么分见 `isRemoteView(_:)`。
+    /// 合成按键打进它们的远控画面不会变成远端的字（MacBook 实测，strategy=typing 时字没到 Studio：
+    /// UU 2026-12-07；RustDesk 1.5.3 2026-12-07、12-08 共 6 句）。
+    static let focusGatedViewerBundleIDs: Set<String> = ["com.netease.uuremote", "com.carriez.rustdesk"]
 
     static func isViewer(_ bundleId: String?) -> Bool {
         guard let bundleId else { return false }
@@ -49,7 +50,7 @@ enum RemoteInsert {
     static let localTextInputRoles: Set<String> = ["AXTextField", "AXTextArea", "AXComboBox", "AXSearchField"]
     static let localTextInputSubroles: Set<String> = ["AXSearchField", "AXSecureTextField"]
 
-    /// 焦点在不在远控画面上（UU 远程这类查看器用）。
+    /// 焦点在不在远控画面上（UU 远程、RustDesk 这类查看器用）。
     ///
     /// 判法：焦点是本机文字输入框、且没铺满所在窗口（不到窗口面积一半）→ 它自己的界面（设备列表的搜索框、登录和设置页的输入框），
     /// 本机出字；其余（远控画面的绘制视图、自绘页签、按钮、窗口本身）→ 远控画面，走远端。

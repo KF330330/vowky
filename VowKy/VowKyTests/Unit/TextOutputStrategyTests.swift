@@ -99,8 +99,38 @@ final class TextOutputStrategyTests: XCTestCase {
     func testIsViewer() {
         XCTAssertTrue(RemoteInsert.isViewer("com.apple.ScreenSharing"))
         XCTAssertTrue(RemoteInsert.isViewer(uu))
+        XCTAssertTrue(RemoteInsert.isViewer(rustdesk))
         XCTAssertFalse(RemoteInsert.isViewer("com.apple.TextEdit"))
         XCTAssertFalse(RemoteInsert.isViewer(nil))
+    }
+
+    // MARK: - RustDesk：和 UU 同一套判法
+
+    private let rustdesk = "com.carriez.rustdesk"
+
+    /// 远控画面（焦点报成窗口、普通视图，或铺满窗口的文本区）走远端。
+    func testRustDesk_remoteCanvas_goesRemote() {
+        XCTAssertEqual(TextOutputService.strategy(bundleId: rustdesk, isElectron: false, focus: probe("AXWindow", size: window)), .remote)
+        XCTAssertEqual(TextOutputService.strategy(bundleId: rustdesk, isElectron: false, focus: probe("AXGroup", size: CGSize(width: 1512, height: 982))), .remote)
+        XCTAssertEqual(TextOutputService.strategy(bundleId: rustdesk, isElectron: false, focus: probe("AXTextArea", size: CGSize(width: 1512, height: 982))), .remote)
+    }
+
+    /// 它自己的输入框（主窗口里填对方编号的框、聊天框）照旧本机出字。
+    func testRustDesk_ownTextField_typesLocally() {
+        XCTAssertEqual(TextOutputService.strategy(bundleId: rustdesk, isElectron: false, focus: probe("AXTextField", size: CGSize(width: 260, height: 36))), .typing)
+        XCTAssertEqual(TextOutputService.strategy(bundleId: rustdesk, isElectron: false, focus: probe("AXTextArea", size: CGSize(width: 300, height: 80))), .typing)
+    }
+
+    func testRustDesk_focusUnreadable_goesRemote() {
+        XCTAssertEqual(TextOutputService.strategy(bundleId: rustdesk, isElectron: false), .remote)
+        XCTAssertEqual(TextOutputService.strategy(bundleId: rustdesk, isElectron: false, focus: probe("AXTextField", axError: -25204)), .remote)
+    }
+
+    func testGateLog_rustDeskRecordsStructureAndDecision() {
+        XCTAssertEqual(RemoteInsert.gateLogLine(bundleId: rustdesk, focus: probe("AXWindow", size: window), strategy: "remote"),
+                       "[TextOutput] viewerGate: app=com.carriez.rustdesk rule=focus role=AXWindow subrole=- id=- size=1512x1010 win=AXWindow/AXStandardWindow winId=- winSize=1512x1010 axErr=- remoteView=true -> remote")
+        XCTAssertEqual(RemoteInsert.gateLogLine(bundleId: rustdesk, focus: nil, strategy: "remote"),
+                       "[TextOutput] viewerGate: app=com.carriez.rustdesk rule=focus focus=none -> remote")
     }
 
     // MARK: - 判定留证据的日志行
