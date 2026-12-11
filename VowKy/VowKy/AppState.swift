@@ -46,6 +46,7 @@ final class AppState: ObservableObject {
     var hotkeyManager: HotkeyManager?
     var textOutputService: TextOutputService?
     var recordingPanel: RecordingPanel?
+    private var remoteInsertReceiver: RemoteInsertReceiver?
 
     /// Timestamp when recording started (for duration tracking)
     private var recordingStartTime: Date?
@@ -247,23 +248,21 @@ final class AppState: ObservableObject {
         print("[VowKy][AppState] setup() complete, skipHotkey: \(skipHotkey)")
     }
 
-    /// 接收别的 Mac 经 ssh 交过来的听写结果，在本机打到光标处（见 `RemoteInsert`）。
-    /// 偏好里没打开接收就不理（每次收到时现读，改偏好不用重启）；日志只记字数。
+    /// 接收别的 Mac 经 ssh 交过来的听写结果，在本机打到光标处；带编号的打完给发送端回执（见 `RemoteInsert`、`RemoteInsertReceiver`）。
+    /// 偏好里没打开接收就不理、也不回（每次收到时现读，改偏好不用重启）；日志只记字数。
     private func startRemoteInsertReceiver() {
+        let receiver = RemoteInsertReceiver(
+            isTrusted: { [permissionChecker] in permissionChecker.isAccessibilityGranted() },
+            insert: { [weak self] text in
+                let service = self?.textOutputService ?? TextOutputService()
+                return await service.insertText(text) == .done
+            }
+        )
+        remoteInsertReceiver = receiver
         DistributedNotificationCenter.default().addObserver(
             forName: RemoteInsert.notificationName, object: nil, queue: .main
-        ) { [weak self] note in
-            MainActor.assumeIsolated {
-                guard let self else { return }
-                guard RemoteInsert.isReceiveEnabled() else {
-                    CrashLogger.log("[RemoteInsert] received but receiving is off, ignored")
-                    return
-                }
-                guard let text = note.userInfo?["text"] as? String, !text.isEmpty else { return }
-                CrashLogger.log("[RemoteInsert] received \(text.count) chars")
-                let service = self.textOutputService ?? TextOutputService()
-                Task { @MainActor in await service.insertText(text) }
-            }
+        ) { note in
+            MainActor.assumeIsolated { receiver.handle(note.userInfo) }
         }
     }
 
@@ -653,7 +652,10 @@ final class AppState: ObservableObject {
             let autoCopy = UserDefaults.standard.bool(forKey: "autoCopyToClipboard")
             let stopToInsertMs = Int(Date().timeIntervalSince(stoppedAt) * 1000)
             CrashLogger.log("[Recognize] Inserting text, autoCopyToClipboard=\(autoCopy), stop→insert=\(stopToInsertMs)ms")
-            await textOutputService?.insertText(finalText, copyToClipboard: autoCopy)
+            let inserted = await textOutputService?.insertText(finalText, copyToClipboard: autoCopy)
+            if case .failed(let message?)? = inserted {
+                errorMessage = message   // 远程出字没拿到回执：浮窗写明卡在哪一环（字已在剪贴板）
+            }
             backupService?.finalizeAndDelete()
             AnalyticsService.shared.trackRecognition()
             let durationMs = Int((Date().timeIntervalSince(self.recordingStartTime ?? Date())) * 1000)
@@ -1056,7 +1058,10 @@ final class AppState: ObservableObject {
             let finalText = text
             recordRecognitionResult(text: finalText, sourceType: "voice")
             let autoCopy = UserDefaults.standard.bool(forKey: "autoCopyToClipboard")
-            await textOutputService?.insertText(finalText, copyToClipboard: autoCopy)
+            let inserted = await textOutputService?.insertText(finalText, copyToClipboard: autoCopy)
+            if case .failed(let message?)? = inserted {
+                errorMessage = message
+            }
             backup.deleteBackup()
             AnalyticsService.shared.trackRecovery()
             state = .idle

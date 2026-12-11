@@ -8,6 +8,15 @@ import ApplicationServices
 /// 不论发到 HID、会话还是直接发给它的进程）一律不转发，它的「粘贴」「发送剪贴板」菜单在连接中也是灰的
 /// （2026-12-07 MacBook 26.5 → Mac Studio 27.2 实测）。所以字走 ssh：本机 `ssh <主机> osascript`
 /// 在远端发分布式通知，远端开了接收的 VowKy 收到后按它本机的出字方式打出来。
+/// （打字必须由远端图形会话里的 VowKy 来做：从 ssh 会话起的进程没有辅助功能权限。）
+///
+/// 成功只认接收端的回执：通知发出去不算数（2026-12-11 远端 VowKy 退出后，字发过去没人接，这头照样记成功，字悄悄丢了）。
+/// 两头的约定：
+/// - 发送端每句给一个编号，远端脚本（`remoteScript`）带着编号和「最晚开始打的时刻」发通知，等接收端回执，
+///   最后一行输出结论（`parseReply`）；ssh 退出码 255 = 连不上。
+/// - 接收端（`RemoteInsertReceiver`）打完回执 ok，打不了回执失败和原因；同一编号只打一次，重复的照第一次的结果再回。
+/// - 远端 VowKy 不在：远端脚本按路径把它拉起来，同一编号补发到它回执或到时限；它在却没回执，一律不补发（它可能已经打了）。
+/// - 旧接收端不认编号、不回执，照旧打字：新发送端算它没应答；旧发送端不带编号，新接收端照旧打、不回执。
 ///
 /// 两头的设置（偏好，暂无界面）：
 /// - 发送端 `remoteInsert.sshHosts`：ssh 主机名或别名，逗号分隔、按顺序试（如 "studio,studio-ts"）；
@@ -129,9 +138,6 @@ enum RemoteInsert {
             + " axErr=\(f.axError.map { "\($0)" } ?? "-") remoteView=\(isRemoteView(f)) -> \(strategy)"
     }
 
-    /// 每台主机最多等这么久（连不上、远端卡住都算失败，换下一台）。
-    static let perHostTimeout: TimeInterval = 8
-
     static func configuredHosts(_ defaults: UserDefaults = .standard) -> [String] {
         (defaults.string(forKey: hostsKey) ?? "")
             .split(separator: ",")
@@ -143,57 +149,361 @@ enum RemoteInsert {
         defaults.bool(forKey: receiveKey)
     }
 
-    /// 远端执行的 JXA：从标准输入读字（UTF-8），发分布式通知。字只走标准输入，不拼进命令行。
-    /// 通知名可换只为单测（单测不能发真名字，否则本机开着接收的 VowKy 会把测试字打进前台程序）。
-    static func remoteScript(notification: String = notificationName.rawValue) -> String {
-        #"ObjC.import("Foundation");var d=$.NSFileHandle.fileHandleWithStandardInput.readDataToEndOfFile;var s=$.NSString.alloc.initWithDataEncoding(d,4);$.NSDistributedNotificationCenter.defaultCenter.postNotificationNameObjectUserInfoDeliverImmediately(""# + notification + #"",$(),$({text:s}),true);"#
+    // MARK: - 回执
+
+    /// 接收端的回执：userInfo = id（发送端给的编号）、ok（"1" 已执行打字 / "0" 没打）、reason（没打的原因，见 `RemoteInsertReceiver.Reason`）。
+    static let ackNotificationName = Notification.Name("com.vowky.remoteInsert.ack")
+
+    // MARK: - 发送端
+
+    /// 一句话从开始发到有结论最多等这么久：几台主机、拉起、补发全算在内。
+    static let sentenceBudget: TimeInterval = 8
+    /// 远端 VowKy 不在时，拉起加补发最晚到开始发之后这么久；超了就不再自动打（用户可能已换了输入框，迟到的字会打错地方）。
+    static let relaunchBudget: TimeInterval = 5
+    /// 交给远端的时限要扣掉的余量：连 ssh、起 osascript、把结论传回来。
+    static let sshMargin: TimeInterval = 0.4
+    /// 剩下不到这么久就不再试下一台主机。
+    static let minHostAttempt: TimeInterval = 2
+
+    /// 远端脚本里除了字以外的参数：都是代码里定的，不含用户内容。单测换通知名、路径和拉起命令，不碰真的 VowKy
+    /// （单测不能发真名字的通知，否则本机开着接收的 VowKy 会把测试字打进前台程序）。
+    struct ScriptConfig: Equatable {
+        var notification = RemoteInsert.notificationName.rawValue
+        var ack = RemoteInsert.ackNotificationName.rawValue
+        /// 「远端 VowKy 在不在」只认从这个路径起的进程：远端可能还登记着同一应用标识的调试版，不能按名字或标识认。
+        var executable = "/Applications/VowKy.app/Contents/MacOS/VowKy"
+        /// 别处的 VowKy（调试版）在跑、正式版不在时，不拉起也不补发：调试版可能已经把这句打了（旧版打了也不回执）。
+        var otherCopySuffix = "/VowKy.app/Contents/MacOS/VowKy"
+        /// 远端 VowKy 不在时这样拉起：按路径开；-g 不抢前台，字要打进用户原来的输入框。
+        var launch = ["/usr/bin/open", "-g", "/Applications/VowKy.app"]
+        /// 远端 VowKy 在：发出后这么久之内它得开始打，过了它就不打（回 expired）。正常几十毫秒就打完了。
+        var presentWindow: TimeInterval = 3
+        /// 开始打到打完、回执传回来的余量（打字前最多等 0.5 秒修饰键松开）。
+        var typingGrace: TimeInterval = 1
+        /// 拉起后每隔这么久用同一编号再发一次（接收端按编号去重），它一注册好接收就能收到，不靠固定睡眠。
+        var repostInterval: TimeInterval = 0.25
     }
 
-    /// ssh 的参数。远端命令整段用单引号包住交给远端 shell（脚本里只有双引号，没有单引号）。
-    static func sshArguments(host: String) -> [String] {
-        ["-o", "BatchMode=yes", "-o", "ConnectTimeout=3", "--", host,
-         "/usr/bin/osascript -l JavaScript -e '\(remoteScript())'"]
+    /// 远端执行的 JXA。字从标准输入读（UTF-8），不拼进命令行。
+    /// 1. ps 看从 `executable` 起的进程在不在（按完整路径比）。
+    /// 2. 在：发一次（带编号和最晚开始打的时刻），等回执；没回执就是没应答，不补发——它在，可能已经打了。
+    /// 3. 不在、也没有别处的 VowKy 在跑：拉起，用同一编号每隔一会儿再发，直到回执或到时限。拉起前它不在，之前没人打过，补发不会重。
+    /// 最后一行输出结论（osascript 把脚本最后一个表达式的值打到标准输出）：
+    /// `vowky-remote-insert ok|ok relaunched|fail <原因>|noack <原因> ms=<远端耗时>`，见 `parseReply`。
+    /// `budget`：从脚本开始算最多等多久；`relaunchBudget`：拉起加补发最晚到脚本开始后多久（秒）。
+    /// 注意 JXA 会把名叫 `run` 的函数当入口在脚本跑完后再调一次，脚本里不能有这个名字。
+    static func remoteScript(id: String, budget: TimeInterval, relaunchBudget: TimeInterval,
+                             config: ScriptConfig = ScriptConfig()) -> String {
+        let params: [String: Any] = [
+            "id": id, "notification": config.notification, "ack": config.ack,
+            "executable": config.executable, "otherCopySuffix": config.otherCopySuffix, "launch": config.launch,
+            "budget": budget, "relaunchBudget": min(relaunchBudget, budget),
+            "presentWindow": config.presentWindow, "typingGrace": config.typingGrace,
+            "repostInterval": config.repostInterval,
+        ]
+        let data = try? JSONSerialization.data(withJSONObject: params, options: [.sortedKeys, .withoutEscapingSlashes])
+        let json = data.flatMap { String(data: $0, encoding: .utf8) } ?? "{}"
+        return #"ObjC.import("Foundation");var C="# + json + ";\n" + scriptBody
     }
 
-    /// 按顺序试各台主机，有一台成功就停。返回成功的主机名；都失败返回 nil。在后台线程跑，不卡主线程。
-    static func send(_ text: String, hosts: [String]) async -> String? {
-        for host in hosts {
-            let ok = await runSSH(host: host, text: text)
-            CrashLogger.log("[RemoteInsert] send host=\(host) ok=\(ok) chars=\(text.count)")
-            if ok { return host }
+    private static let scriptBody = #"""
+        function now(){return $.NSDate.date.timeIntervalSince1970;}
+        var t0=now();
+        var text=$.NSString.alloc.initWithDataEncoding($.NSFileHandle.fileHandleWithStandardInput.readDataToEndOfFile,4);
+        var center=$.NSDistributedNotificationCenter.defaultCenter;
+        var reply=null;
+        ObjC.registerSubclass({name:"VowKyRemoteInsertAck",methods:{"ack:":{types:["void",["id"]],implementation:function(n){
+        try{var u=n.userInfo;if(ObjC.unwrap(u.objectForKey("id"))!==C.id)return;
+        reply={ok:ObjC.unwrap(u.objectForKey("ok"))==="1",why:String(ObjC.unwrap(u.objectForKey("reason"))||"-")};}catch(e){}}}}});
+        var observer=$.VowKyRemoteInsertAck.alloc.init;
+        center.addObserverSelectorNameObject(observer,"ack:",C.ack,$());
+        function post(deadline){center.postNotificationNameObjectUserInfoDeliverImmediately(C.notification,$(),$({text:text,id:C.id,deadline:deadline}),true);}
+        function pump(until){var loop=$.NSRunLoop.currentRunLoop;while(reply===null&&now()<until){loop.runModeBeforeDate($.NSDefaultRunLoopMode,$.NSDate.dateWithTimeIntervalSinceNow(Math.max(0.01,Math.min(0.05,until-now()))));}}
+        function spawn(argv,capture){var t=$.NSTask.alloc.init;t.launchPath=argv[0];t.arguments=$(argv.slice(1));
+        var p=$.NSPipe.pipe,none=$.NSFileHandle.fileHandleWithNullDevice;t.standardInput=none;t.standardOutput=capture?p:none;t.standardError=none;t.launch;
+        var out=capture?ObjC.unwrap($.NSString.alloc.initWithDataEncoding(p.fileHandleForReading.readDataToEndOfFile,4)):"";t.waitUntilExit;return{code:t.terminationStatus,out:out};}
+        function answer(ok){return reply===null?null:(reply.ok?ok:"fail "+reply.why);}
+        var r;
+        try{var ps=spawn(["/bin/ps","-xo","comm="],true),mine=false,other=false;
+        ps.out.split("\n").forEach(function(l){l=l.trim();if(l===C.executable)mine=true;else if(C.otherCopySuffix&&l.endsWith(C.otherCopySuffix))other=true;});
+        if(ps.code!==0)r="noack ps-failed";
+        else if(mine){var dl=t0+Math.min(C.presentWindow,C.budget-C.typingGrace);post(dl);pump(dl+C.typingGrace);r=answer("ok")||"noack present";}
+        else if(other)r="noack other-copy";
+        else{var launched=false;try{launched=spawn(C.launch,false).code===0;}catch(e){}
+        if(!launched)r="noack launch-failed";
+        else{var last=t0+C.relaunchBudget-C.typingGrace;while(reply===null&&now()<last){post(last);pump(Math.min(last,now()+C.repostInterval));}
+        pump(t0+C.relaunchBudget);r=answer("ok relaunched")||"noack launched-late";}}}
+        catch(e){r="noack script-error";}
+        "vowky-remote-insert "+r+" ms="+Math.round((now()-t0)*1000);
+        """#
+
+    /// ssh 的参数。远端命令交给远端 shell，脚本整段用单引号包住（脚本里的单引号转成 '\''，正常没有）。
+    static func sshArguments(host: String, script: String) -> [String] {
+        let quoted = "'" + script.replacingOccurrences(of: "'", with: #"'\''"#) + "'"
+        return ["-o", "BatchMode=yes", "-o", "ConnectTimeout=3", "--", host,
+                "/usr/bin/osascript -l JavaScript -e " + quoted]
+    }
+
+    /// 远端脚本的结论。
+    enum Reply: Equatable {
+        /// 接收端回执已执行打字；relaunched = 它原先不在，拉起后补发的。
+        case typed(relaunched: Bool)
+        /// 接收端回了「打不了」（原因见 `RemoteInsertReceiver.Reason`）。
+        case refused(String)
+        /// 没拿到回执：在但不接（接收开关关着、旧版不回执、卡住）、拉起失败或太晚、别处的 VowKy 在跑、远端脚本出错；
+        /// 也包括接收端回 expired（轮到它时已过最晚开始时刻，没打）。
+        case noAnswer(String)
+    }
+
+    static let replyPrefix = "vowky-remote-insert "
+
+    /// 从远端标准输出里认结论：取最后一行以 `replyPrefix` 开头的（远端 shell 启动时可能先打别的）。原因只留字母数字和连字符。
+    static func parseReply(_ stdout: String) -> Reply? {
+        guard let line = stdout.split(whereSeparator: \.isNewline).last(where: { $0.hasPrefix(replyPrefix) }) else { return nil }
+        let words = line.dropFirst(replyPrefix.count).split(separator: " ")
+            .filter { !$0.hasPrefix("ms=") }
+            .map { String($0.filter { $0.isASCII && ($0.isLetter || $0.isNumber || $0 == "-") }) }
+        let detail = words.count > 1 ? words[1] : "-"
+        switch words.first {
+        case "ok": return .typed(relaunched: detail == "relaunched")
+        case "fail": return detail == RemoteInsertReceiver.Reason.expired.rawValue ? .noAnswer(detail) : .refused(detail)
+        case "noack": return .noAnswer(detail)
+        default: return nil
         }
-        return nil
     }
 
-    private static func runSSH(host: String, text: String) async -> Bool {
+    /// 一句话送到了哪一步。
+    enum Outcome: Equatable {
+        /// 接收端确认已执行打字（目标程序最后有没有显示出来看不到，这一层不承诺）。
+        case typed(host: String, relaunched: Bool)
+        /// 所有主机都连不上（或时间用完，没再试下一台）。
+        case unreachable
+        /// 连上了，没拿到「已打字」的回执（细分见 `Reply.noAnswer`）。
+        case noAnswer(host: String, detail: String)
+        /// 接收端回了「打不了」。
+        case refused(host: String, detail: String)
+
+        var logDescription: String {
+            switch self {
+            case .typed(let host, let relaunched): return "typed via \(host)\(relaunched ? " after relaunch" : "")"
+            case .unreachable: return "unreachable"
+            case .noAnswer(let host, let detail): return "no answer from \(host) (\(detail))"
+            case .refused(let host, let detail): return "refused by \(host) (\(detail))"
+            }
+        }
+    }
+
+    /// 没送到时浮窗里那句话，写明卡在哪一环；送到了为 nil。`hosts`：连不上时列出试过的主机。
+    @MainActor
+    static func failureMessage(_ outcome: Outcome, hosts: [String]) -> String? {
+        switch outcome {
+        case .typed: return nil
+        case .unreachable: return L("remoteInsert.error.unreachable", hosts.joined(separator: "/"))
+        case .noAnswer(let host, _): return L("remoteInsert.error.noAnswer", host)
+        case .refused(let host, _): return L("remoteInsert.error.refused", host)
+        }
+    }
+
+    /// 跑一次 ssh 的结果。status 255 = ssh 自己没连上（远端命令的退出码原样透传，osascript 不会给 255）。
+    struct SSHResult: Equatable {
+        var status: Int32
+        var stdout: String
+        var stderr: String
+        var timedOut: Bool
+    }
+
+    typealias SSHRunner = (_ host: String, _ arguments: [String], _ text: String, _ timeout: TimeInterval) async -> SSHResult
+
+    /// 按顺序试各台主机，连不上才换下一台；连上了就以那台的结论为准（几个地址通常是同一台机器，
+    /// 换地址再发只会撞上同一个接收端——即使发了，同一编号它也只打一次）。
+    /// 全程不超过 `sentenceBudget`；在后台线程跑 ssh，不卡主线程。日志只记字数、编号前 8 位和结论，不记字。
+    static func send(_ text: String, hosts: [String], id: String = UUID().uuidString,
+                     config: ScriptConfig = ScriptConfig(),
+                     now: () -> Date = Date.init,
+                     run: SSHRunner = RemoteInsert.runSSH) async -> Outcome {
+        let start = now()
+        let tag = String(id.prefix(8))
+        for host in hosts {
+            let elapsed = now().timeIntervalSince(start)
+            let remaining = sentenceBudget - elapsed
+            guard remaining >= minHostAttempt else {
+                CrashLogger.log("[RemoteInsert] send id=\(tag) host=\(host) skipped: \(Int(elapsed * 1000))ms already used")
+                break
+            }
+            let script = remoteScript(id: id, budget: remaining - sshMargin,
+                                      relaunchBudget: relaunchBudget - elapsed - sshMargin, config: config)
+            let result = await run(host, sshArguments(host: host, script: script), text, remaining)
+            let ms = Int(now().timeIntervalSince(start) * 1000)
+            if result.timedOut || result.status == 255 {
+                CrashLogger.log("[RemoteInsert] send id=\(tag) host=\(host) unreachable exit=\(result.status) timedOut=\(result.timedOut) ms=\(ms) chars=\(text.count) err=\(result.stderr.prefix(200))")
+                continue
+            }
+            guard let reply = parseReply(result.stdout) else {
+                CrashLogger.log("[RemoteInsert] send id=\(tag) host=\(host) no reply exit=\(result.status) ms=\(ms) chars=\(text.count) err=\(result.stderr.prefix(200))")
+                return .noAnswer(host: host, detail: "exit\(result.status)")
+            }
+            CrashLogger.log("[RemoteInsert] send id=\(tag) host=\(host) reply=\(reply) ms=\(ms) chars=\(text.count)")
+            switch reply {
+            case .typed(let relaunched): return .typed(host: host, relaunched: relaunched)
+            case .refused(let why): return .refused(host: host, detail: why)
+            case .noAnswer(let why): return .noAnswer(host: host, detail: why)
+            }
+        }
+        return .unreachable
+    }
+
+    /// 起 ssh，字从标准输入送过去；超过 `timeout` 还没完就停掉它，算超时。
+    static func runSSH(host: String, arguments: [String], text: String, timeout: TimeInterval) async -> SSHResult {
         await withCheckedContinuation { cont in
             DispatchQueue.global(qos: .userInitiated).async {
                 let p = Process()
                 p.executableURL = URL(fileURLWithPath: "/usr/bin/ssh")
-                p.arguments = sshArguments(host: host)
-                let input = Pipe(), errPipe = Pipe()
+                p.arguments = arguments
+                let input = Pipe(), output = Pipe(), errPipe = Pipe()
                 p.standardInput = input
-                p.standardOutput = FileHandle.nullDevice
+                p.standardOutput = output
                 p.standardError = errPipe
                 do { try p.run() } catch {
                     CrashLogger.log("[RemoteInsert] ssh launch failed: \(error.localizedDescription)")
-                    cont.resume(returning: false); return
+                    cont.resume(returning: SSHResult(status: 255, stdout: "", stderr: "", timedOut: false)); return
                 }
                 input.fileHandleForWriting.write(Data(text.utf8))
                 try? input.fileHandleForWriting.close()
-                let deadline = Date().addingTimeInterval(perHostTimeout)
+                let deadline = Date().addingTimeInterval(timeout)
                 while p.isRunning && Date() < deadline { usleep(20_000) }
                 if p.isRunning {
                     p.terminate()
-                    CrashLogger.log("[RemoteInsert] ssh host=\(host) timed out")
-                    cont.resume(returning: false); return
+                    cont.resume(returning: SSHResult(status: -1, stdout: "", stderr: "", timedOut: true)); return
                 }
-                if p.terminationStatus != 0 {
-                    let err = String(data: errPipe.fileHandleForReading.readDataToEndOfFile(), encoding: .utf8) ?? ""
-                    CrashLogger.log("[RemoteInsert] ssh host=\(host) exit=\(p.terminationStatus) err=\(err.prefix(200))")
-                }
-                cont.resume(returning: p.terminationStatus == 0)
+                let out = String(data: output.fileHandleForReading.readDataToEndOfFile(), encoding: .utf8) ?? ""
+                let err = String(data: errPipe.fileHandleForReading.readDataToEndOfFile(), encoding: .utf8) ?? ""
+                cont.resume(returning: SSHResult(status: p.terminationStatus, stdout: out, stderr: err, timedOut: false))
             }
+        }
+    }
+}
+
+// MARK: - 接收端
+
+/// 接收端：收到一句就在本机出字。带编号的（新发送端）打完回执；同一编号只打一次，重复的照第一次的结果再回。
+/// 回执的「成功」只到「打字动作执行了」：目标程序最后有没有把字显示出来，这里看不到。
+/// 接收开关关着时什么都不回（发送端算没应答），开着时任何本机程序都能经这条通知往前台打字，所以默认关。
+@MainActor
+final class RemoteInsertReceiver {
+    /// 回执里没打的原因：固定的英文词，发送端只认、只记它们。
+    enum Reason: String {
+        /// 轮到它时已过发送端给的最晚开始时刻（主线程被占住等）：不打了，免得迟到的字打错地方。
+        case expired
+        /// 没有辅助功能权限，合成按键发不出去。
+        case noAccessibility
+        /// 出字流程说没打出去（比如本机前台又是远程桌面查看器，往外送也没送到）。
+        case notTyped
+    }
+
+    struct Request: Equatable {
+        let text: String
+        /// 发送端给的编号；旧发送端不带。
+        let id: String?
+        /// 最晚开始打的时刻（远端脚本按本机时钟算的）；旧发送端不带。
+        let deadline: Date?
+    }
+
+    static func parse(_ userInfo: [AnyHashable: Any]?) -> Request? {
+        guard let text = userInfo?["text"] as? String, !text.isEmpty else { return nil }
+        let id = (userInfo?["id"] as? String).flatMap { $0.isEmpty ? nil : $0 }
+        let deadline = (userInfo?["deadline"] as? NSNumber).map { Date(timeIntervalSince1970: $0.doubleValue) }
+        return Request(text: text, id: id, deadline: deadline)
+    }
+
+    /// 记住最近这么多个编号（一句话最多补发十几次，远够用）。
+    static let rememberCount = 64
+
+    private enum Entry {
+        case typing
+        case done(ok: Bool, reason: String)
+    }
+
+    private let isEnabled: () -> Bool
+    private let isTrusted: () -> Bool
+    private let now: () -> Date
+    private let insert: @MainActor (String) async -> Bool
+    private let postAck: (_ id: String, _ ok: Bool, _ reason: String) -> Void
+    private var entries: [String: Entry] = [:]
+    private var order: [String] = []
+
+    /// `insert`：交给本机出字流程，执行完返回 true；没打出去返回 false。
+    init(isEnabled: @escaping () -> Bool = { RemoteInsert.isReceiveEnabled() },
+         isTrusted: @escaping () -> Bool = { AXIsProcessTrusted() },
+         now: @escaping () -> Date = Date.init,
+         insert: @escaping @MainActor (String) async -> Bool,
+         postAck: @escaping (_ id: String, _ ok: Bool, _ reason: String) -> Void = RemoteInsertReceiver.postDistributedAck) {
+        self.isEnabled = isEnabled
+        self.isTrusted = isTrusted
+        self.now = now
+        self.insert = insert
+        self.postAck = postAck
+    }
+
+    /// 生产用的回执：分布式通知，立即送达（远端脚本不是 App，不会被挂起，但别的观察者可能是）。
+    nonisolated static func postDistributedAck(id: String, ok: Bool, reason: String) {
+        DistributedNotificationCenter.default().postNotificationName(
+            RemoteInsert.ackNotificationName, object: nil,
+            userInfo: ["id": id, "ok": ok ? "1" : "0", "reason": reason], deliverImmediately: true)
+    }
+
+    func handle(_ userInfo: [AnyHashable: Any]?) {
+        guard isEnabled() else {
+            CrashLogger.log("[RemoteInsert] received but receiving is off, ignored")
+            return
+        }
+        guard let request = Self.parse(userInfo) else { return }
+        guard let id = request.id else {
+            // 旧发送端：不带编号、不等回执，照旧打
+            CrashLogger.log("[RemoteInsert] received \(request.text.count) chars (no id, no ack)")
+            let insert = self.insert
+            Task { @MainActor in _ = await insert(request.text) }
+            return
+        }
+        let tag = String(id.prefix(8))
+        switch entries[id] {
+        case .done(let ok, let reason)?:
+            CrashLogger.log("[RemoteInsert] repeat id=\(tag), ack again ok=\(ok)")
+            postAck(id, ok, reason)
+            return
+        case .typing?:
+            CrashLogger.log("[RemoteInsert] repeat id=\(tag) while typing, ignored")
+            return
+        case nil:
+            break
+        }
+        remember(id, .typing)
+        CrashLogger.log("[RemoteInsert] received \(request.text.count) chars id=\(tag)")
+        if let deadline = request.deadline, now() > deadline {
+            finish(id, ok: false, reason: .expired)
+            return
+        }
+        guard isTrusted() else {
+            finish(id, ok: false, reason: .noAccessibility)
+            return
+        }
+        Task { @MainActor in
+            let ok = await self.insert(request.text)
+            self.finish(id, ok: ok, reason: ok ? nil : .notTyped)
+        }
+    }
+
+    private func finish(_ id: String, ok: Bool, reason: Reason?) {
+        let why = reason?.rawValue ?? "-"
+        remember(id, .done(ok: ok, reason: why))
+        CrashLogger.log("[RemoteInsert] ack id=\(id.prefix(8)) ok=\(ok) reason=\(why)")
+        postAck(id, ok, why)
+    }
+
+    private func remember(_ id: String, _ entry: Entry) {
+        if entries[id] == nil { order.append(id) }
+        entries[id] = entry
+        while order.count > Self.rememberCount {
+            entries.removeValue(forKey: order.removeFirst())
         }
     }
 }

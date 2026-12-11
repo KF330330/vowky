@@ -485,6 +485,11 @@
 "appState.error.recognitionFailed" = "识别失败，请重试";
 "appState.backup.unrecognizedFilename" = "VowKy 未识别";
 
+/* Remote insert (dictating through a remote desktop) */
+"remoteInsert.error.unreachable" = "连不上 %@，字已放进剪贴板";
+"remoteInsert.error.noAnswer" = "%@ 上的 VowKy 没应答，字已放进剪贴板";
+"remoteInsert.error.refused" = "%@ 上的 VowKy 打不了字，字已放进剪贴板";
+
 /* AudioRecorder errors */
 "audioRecorder.error.formatCreationFailed" = "音频格式初始化失败，请重试";
 "audioRecorder.error.converterCreationFailed" = "无法转换麦克风音频格式（%lld Hz，%lld 声道），请检查系统输入设备";

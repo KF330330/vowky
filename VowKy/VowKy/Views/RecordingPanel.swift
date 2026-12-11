@@ -106,6 +106,8 @@ final class RecordingPanel {
                 case .idle:
                     // Coming from recognizing with no new result = recognition failed
                     if oldState == .recognizing {
+                        // 识别出了字、出字却没成（隔着远程桌面时远端没确认）：浮窗已随识别结果收起，重新亮出来写明原因
+                        if self.appState.errorMessage != nil { self.show() }
                         self.showToastThenHide()
                     } else if oldState == .recording && self.appState.isShowingMicZeroError {
                         // 麦克风全零：停录后直接回空闲，「即将自动重启 / 请手动重启」提示必须留给用户看见

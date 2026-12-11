@@ -485,6 +485,11 @@
 "appState.error.recognitionFailed" = "Recognition failed — please try again";
 "appState.backup.unrecognizedFilename" = "VowKy Unrecognized";
 
+/* Remote insert (dictating through a remote desktop) */
+"remoteInsert.error.unreachable" = "Can't reach %@ — text copied to clipboard";
+"remoteInsert.error.noAnswer" = "VowKy on %@ didn't answer — text copied to clipboard";
+"remoteInsert.error.refused" = "VowKy on %@ can't type — text copied to clipboard";
+
 /* AudioRecorder errors */
 "audioRecorder.error.formatCreationFailed" = "Failed to initialize the audio format — please try again";
 "audioRecorder.error.converterCreationFailed" = "Cannot convert the microphone format (%lld Hz, %lld ch) — check your system input device";

@@ -14,6 +14,13 @@ final class TextOutputService {
         case remote
     }
 
+    /// 出字结果。本机出字恒为 .done（目标程序最后显示没有，这里看不到）；远程出字没拿到对方「已打字」的回执为 .failed，
+    /// message 是浮窗里写明卡在哪一环的那句话（没配远端主机时为 nil：照旧只放剪贴板、响一声）。
+    enum InsertResult: Equatable {
+        case done
+        case failed(message: String?)
+    }
+
     /// `focus`：前台键盘焦点元素的结构特征，只对 UU 远程、RustDesk 这类「只有远控画面才算远程」的查看器有用（见 `RemoteInsert.isRemoteView`）。
     static func strategy(bundleId: String?, isElectron: Bool, focus: RemoteInsert.FocusProbe? = nil) -> Strategy {
         if let bundleId {
@@ -28,7 +35,8 @@ final class TextOutputService {
     /// and CGEvent keyboard simulation for native macOS apps.
     /// CGEvent 分支先等用户松开停止快捷键的修饰键（最多 0.5 s），防止合成按键继承 ⌘ 变成「a」。
     @MainActor
-    func insertText(_ text: String, copyToClipboard: Bool = false) async {
+    @discardableResult
+    func insertText(_ text: String, copyToClipboard: Bool = false) async -> InsertResult {
         let frontApp = NSWorkspace.shared.frontmostApplication
         let appName = frontApp?.localizedName ?? "unknown"
         let bundleId = frontApp?.bundleIdentifier ?? "unknown"
@@ -44,7 +52,7 @@ final class TextOutputService {
         }
         print("[VowKy][TextOutput] insertText() called with: \(text), copyToClipboard: \(copyToClipboard)")
         if strategy == .remote {
-            await insertRemotely(text, copyToClipboard: copyToClipboard)
+            return await insertRemotely(text, copyToClipboard: copyToClipboard)
         } else if strategy == .clipboardPaste {
             print("[VowKy][TextOutput] Electron app detected, using clipboard strategy")
             insertViaClipboard(text, keepInClipboard: copyToClipboard)
@@ -60,29 +68,35 @@ final class TextOutputService {
             }
         }
         print("[VowKy][TextOutput] Text inserted (\(text.utf16.count) chars)")
+        return .done
     }
 
     // MARK: - Private
 
-    /// 交给远端 Mac 打；没配主机或都没送到，就把字放进本机剪贴板、提示音一声，用户手按 ⌘V
-    /// （真按键时屏幕共享会先把本机剪贴板送到远端再粘贴）。这一路不还原剪贴板。
+    /// 交给远端 Mac 打，成功只认远端 VowKy「已打字」的回执（见 `RemoteInsert`）。没配主机或没拿到回执，就把字放进本机剪贴板、
+    /// 提示音一声，用户手按 ⌘V（真按键时屏幕共享会先把本机剪贴板送到远端再粘贴）；没拿到回执的还写明卡在哪一环。这一路不还原剪贴板。
     @MainActor
-    private func insertRemotely(_ text: String, copyToClipboard: Bool) async {
+    private func insertRemotely(_ text: String, copyToClipboard: Bool) async -> InsertResult {
         let hosts = RemoteInsert.configuredHosts()
-        if !hosts.isEmpty, let host = await RemoteInsert.send(text, hosts: hosts) {
-            CrashLogger.log("[TextOutput] remote: sent via \(host)")
+        var outcome: RemoteInsert.Outcome?
+        if !hosts.isEmpty {
+            outcome = await RemoteInsert.send(text, hosts: hosts)
+        }
+        if let outcome, case .typed = outcome {
+            CrashLogger.log("[TextOutput] remote: \(outcome.logDescription), receiver confirmed")
             if copyToClipboard {
                 let pb = NSPasteboard.general
                 pb.clearContents()
                 pb.setString(text, forType: .string)
             }
-            return
+            return .done
         }
         let pb = NSPasteboard.general
         pb.clearContents()
         pb.setString(text, forType: .string)
         NSSound.beep()
-        CrashLogger.log("[TextOutput] remote: \(hosts.isEmpty ? "no host configured" : "send failed"), text left in clipboard for manual ⌘V")
+        CrashLogger.log("[TextOutput] remote: \(outcome?.logDescription ?? "no host configured"), text left in clipboard for manual ⌘V")
+        return .failed(message: outcome.flatMap { RemoteInsert.failureMessage($0, hosts: hosts) })
     }
 
     /// Detect if the frontmost app is an Electron app by checking for Electron Framework.

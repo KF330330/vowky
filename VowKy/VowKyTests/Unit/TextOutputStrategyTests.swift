@@ -176,54 +176,24 @@ final class TextOutputStrategyTests: XCTestCase {
         XCTAssertFalse(RemoteInsert.isReceiveEnabled(suite()))
     }
 
-    // MARK: - ssh 参数
+    // MARK: - ssh 参数（远端脚本和回执约定见 RemoteInsertAckTests）
 
     func testSSHArguments_batchModeAndHostAfterDoubleDash() {
-        let args = RemoteInsert.sshArguments(host: "studio")
+        let args = RemoteInsert.sshArguments(host: "studio", script: "x")
         XCTAssertTrue(args.contains("BatchMode=yes"))
         let dash = args.firstIndex(of: "--")
         XCTAssertNotNil(dash)
         XCTAssertEqual(args[dash! + 1], "studio")
     }
 
-    /// 远端命令整段单引号包住；脚本里不能有单引号，否则远端 shell 会拆开。
-    func testSSHArguments_remoteCommandSingleQuotedWithoutInnerQuote() {
-        let cmd = RemoteInsert.sshArguments(host: "studio").last!
+    /// 远端命令整段单引号包住；生产脚本里没有单引号，万一有也转成 '\'' 不让远端 shell 拆开。
+    func testSSHArguments_remoteCommandSingleQuoted() {
+        let script = RemoteInsert.remoteScript(id: "abc", budget: 7.6, relaunchBudget: 4.6)
+        let cmd = RemoteInsert.sshArguments(host: "studio", script: script).last!
         XCTAssertTrue(cmd.hasPrefix("/usr/bin/osascript -l JavaScript -e '"))
         XCTAssertTrue(cmd.hasSuffix("'"))
-        XCTAssertFalse(RemoteInsert.remoteScript().contains("'"))
-        XCTAssertTrue(RemoteInsert.remoteScript().contains(RemoteInsert.notificationName.rawValue))
-    }
-
-    // MARK: - 远端脚本（本机跑，测试专用通知名）
-
-    /// 字从标准输入进、经分布式通知原样出来：中文、引号、$、反引号、换行都不变。
-    func testRemoteScript_deliversStdinTextVerbatim() throws {
-        let name = "com.vowky.test.remoteInsert.\(UUID().uuidString)"
-        let text = "测试：引号' \" $HOME `x`\n第二行 🎤"
-        let got = expectation(description: "notification")
-        var received: String?
-        let token = DistributedNotificationCenter.default().addObserver(
-            forName: Notification.Name(name), object: nil, queue: .main
-        ) { note in
-            received = note.userInfo?["text"] as? String
-            got.fulfill()
-        }
-        defer { DistributedNotificationCenter.default().removeObserver(token) }
-
-        let p = Process()
-        p.executableURL = URL(fileURLWithPath: "/usr/bin/osascript")
-        p.arguments = ["-l", "JavaScript", "-e", RemoteInsert.remoteScript(notification: name)]
-        let input = Pipe()
-        p.standardInput = input
-        p.standardOutput = FileHandle.nullDevice
-        try p.run()
-        input.fileHandleForWriting.write(Data(text.utf8))
-        try input.fileHandleForWriting.close()
-        p.waitUntilExit()
-        XCTAssertEqual(p.terminationStatus, 0)
-
-        wait(for: [got], timeout: 5)
-        XCTAssertEqual(received, text)
+        XCTAssertFalse(script.contains("'"))
+        XCTAssertEqual(RemoteInsert.sshArguments(host: "h", script: "a'b").last!,
+                       #"/usr/bin/osascript -l JavaScript -e 'a'\''b'"#)
     }
 }
