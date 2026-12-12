@@ -16,9 +16,19 @@ final class TextOutputService {
 
     /// 出字结果。本机出字恒为 .done（目标程序最后显示没有，这里看不到）；远程出字没拿到对方「已打字」的回执为 .failed，
     /// message 是浮窗里写明卡在哪一环的那句话（字已放进剪贴板）。
+    /// .expired：别的 Mac 转来的字，轮到发按键时已过它的最晚开始时刻，没打（只有 `Source.forwarded` 带时限时会有）。
     enum InsertResult: Equatable {
         case done
         case failed(message: String?)
+        case expired
+    }
+
+    /// 字从哪来。
+    enum Source: Equatable {
+        /// 本机听写。
+        case local
+        /// 别的 Mac 经 ssh 转来的（`RemoteInsertReceiver`）；startBy = 最晚开始打的时刻（旧发送端不带）。
+        case forwarded(startBy: Date?)
     }
 
     /// `remoteEnabled`：本机设置过远端主机（`RemoteInsert.configuredHosts` 非空）。没设置就不走远程，查看器在前台时也照旧本机出字，
@@ -37,18 +47,18 @@ final class TextOutputService {
     /// Uses clipboard paste for Electron apps (CGEvent causes duplication in Chromium),
     /// and CGEvent keyboard simulation for native macOS apps.
     /// CGEvent 分支先等用户松开停止快捷键的修饰键（最多 0.5 s），防止合成按键继承 ⌘ 变成「a」。
-    /// `fromRemoteSender`：字是别的 Mac 经 ssh 转来的（`RemoteInsertReceiver`）。这时前台若又是远控画面，
-    /// 本机没设置远端主机就打不出去（合成按键进不了远控画面）：回 .failed，由发送端放剪贴板兜底，不假装打了。
+    /// 转来的字（`Source.forwarded`）：前台若又是远控画面，本机没设置远端主机就打不出去（合成按键进不了远控画面），
+    /// 回 .failed 由发送端放剪贴板兜底，不假装打了；等修饰键松开之后已过最晚开始时刻的，回 .expired 不打。
     @MainActor
     @discardableResult
-    func insertText(_ text: String, copyToClipboard: Bool = false, fromRemoteSender: Bool = false) async -> InsertResult {
+    func insertText(_ text: String, copyToClipboard: Bool = false, source: Source = .local) async -> InsertResult {
         let frontApp = NSWorkspace.shared.frontmostApplication
         let appName = frontApp?.localizedName ?? "unknown"
         let bundleId = frontApp?.bundleIdentifier ?? "unknown"
         let isElectron = isFrontmostElectron()
         // 远程出字只在设置过远端主机的电脑上启用；没设置的连焦点都不探测（转来的字除外，要认出远控画面好如实回「没打」）
         let hosts = RemoteInsert.configuredHosts()
-        let recognizeRemoteView = !hosts.isEmpty || fromRemoteSender
+        let recognizeRemoteView = !hosts.isEmpty || source != .local
         var focus: RemoteInsert.FocusProbe?
         if recognizeRemoteView, let frontApp, RemoteInsert.focusGatedViewerBundleIDs.contains(bundleId) {
             focus = RemoteInsert.probeFocus(pid: frontApp.processIdentifier)
@@ -72,6 +82,11 @@ final class TextOutputService {
         } else {
             let wait = await ModifierReleaseWaiter.wait()
             CrashLogger.log("[TextOutput] modifiers before insert: initial=0x\(String(wait.initialFlags, radix: 16)) final=0x\(String(wait.finalFlags, radix: 16)) waited=\(wait.waitedMs)ms released=\(wait.released)")
+            // 转来的字：等修饰键这段主线程可能被占住，发按键前再看一次时限（发送端过了时限就报没应答、字进了剪贴板）
+            if Self.forwardedTooLate(source) {
+                CrashLogger.log("[TextOutput] forwarded text past its start deadline after modifier wait: not typed")
+                return .expired
+            }
             insertViaCGEvent(text)
             if copyToClipboard {
                 let pb = NSPasteboard.general
@@ -82,6 +97,12 @@ final class TextOutputService {
         }
         print("[VowKy][TextOutput] Text inserted (\(text.utf16.count) chars)")
         return .done
+    }
+
+    /// 转来的字已过最晚开始时刻（本机听写、旧发送端不带时限的字恒为 false）。
+    static func forwardedTooLate(_ source: Source, now: Date = Date()) -> Bool {
+        guard case .forwarded(let startBy?) = source else { return false }
+        return now > startBy
     }
 
     // MARK: - Private

@@ -14,8 +14,8 @@ import ApplicationServices
 /// 两头的约定：
 /// - 发送端每句给一个编号，远端脚本（`remoteScript`）带着编号和「最晚开始打的时刻」发通知，等接收端回执，
 ///   最后一行输出结论（`parseReply`）；ssh 退出码 255 = 连不上。
-/// - 远端脚本先打一行就绪（`readyLine`），发送端这时才把字连同「这次 ssh 到远端就绪花了多久」送过去（`scriptInput`），
-///   远端的各个时限扣掉这段再从拿到字起算：时限按发送端开始发算，不受建连快慢影响，两台的钟也不用对。
+/// - 远端脚本先打一行就绪（`readyLine`），发送端这时才把字连同「这次 ssh 到看见就绪花了多久」送过去（`scriptInput`），
+///   远端从打就绪行那一刻起、扣掉这段计时：时限按发送端开始发算，不受建连和送字快慢影响（只会偏早），两台的钟也不用对。
 /// - 接收端（`RemoteInsertReceiver`）打完回执 ok，打不了回执失败和原因；同一编号只打一次，重复的照第一次的结果再回。
 /// - 远端 VowKy 不在：远端脚本按路径把它拉起来，同一编号补发到它回执或到时限；它在却没回执，一律不补发（它可能已经打了）。
 /// - 旧接收端不认编号、不回执，照旧打字：新发送端算它没应答；旧发送端不带编号，新接收端照旧打、不回执。
@@ -195,7 +195,8 @@ enum RemoteInsert {
     /// 最后一行输出结论（osascript 把脚本最后一个表达式的值打到标准输出）：
     /// `vowky-remote-insert ok|ok relaunched|fail <原因>|noack <原因> ms=<远端耗时>`，见 `parseReply`。
     /// `budget`：从这次 ssh 起跑算最多等多久；`relaunchBudget`：拉起加补发最晚到这次 ssh 起跑后多久（秒）。
-    /// 远端扣掉建连花掉的秒数，从拿到字起计时。
+    /// 远端从打出就绪行那一刻起算、扣掉发送端看见它时已花掉的秒数：就绪行传回来的那段只会让时限偏早，
+    /// 字送过来路上卡多久都不会让时限往后拖。
     /// 注意 JXA 会把名叫 `run` 的函数当入口在脚本跑完后再调一次，脚本里不能有这个名字。
     static func remoteScript(id: String, budget: TimeInterval, relaunchBudget: TimeInterval,
                              config: ScriptConfig = ScriptConfig()) -> String {
@@ -213,12 +214,12 @@ enum RemoteInsert {
 
     private static let scriptBody = #"""
         function now(){return $.NSDate.date.timeIntervalSince1970;}
-        var tStart=now();
+        var t0=now();
         $.NSFileHandle.fileHandleWithStandardOutput.writeData($(C.ready+"\n").dataUsingEncoding(4));
         var raw=ObjC.unwrap($.NSString.alloc.initWithDataEncoding($.NSFileHandle.fileHandleWithStandardInput.readDataToEndOfFile,4))||"";
         var cut=raw.lastIndexOf("\u0000"),text=cut<0?raw:raw.slice(0,cut);
         var used=cut<0?0:Math.max(0,parseFloat(raw.slice(cut+1))||0);
-        var t0=now(),budget=C.budget-used,relaunchBudget=Math.min(C.relaunchBudget-used,budget);
+        var budget=C.budget-used,relaunchBudget=Math.min(C.relaunchBudget-used,budget);
         var center=$.NSDistributedNotificationCenter.defaultCenter;
         var reply=null;
         ObjC.registerSubclass({name:"VowKyRemoteInsertAck",methods:{"ack:":{types:["void",["id"]],implementation:function(n){
@@ -243,7 +244,7 @@ enum RemoteInsert {
         else{var last=t0+relaunchBudget-C.typingGrace;while(reply===null&&now()<last){post(last);pump(Math.min(last,now()+C.repostInterval));}
         pump(t0+relaunchBudget);r=answer("ok relaunched")||"noack launched-late";}}}
         catch(e){r="noack script-error";}
-        "vowky-remote-insert "+r+" ms="+Math.round((now()-tStart)*1000);
+        "vowky-remote-insert "+r+" ms="+Math.round((now()-t0)*1000);
         """#
 
     /// ssh 的参数。远端命令交给远端 shell，脚本整段用单引号包住（脚本里的单引号转成 '\''，正常没有）。
@@ -515,16 +516,16 @@ final class RemoteInsertReceiver {
     private let isEnabled: () -> Bool
     private let isTrusted: () -> Bool
     private let now: () -> Date
-    private let insert: @MainActor (String) async -> Bool
+    private let insert: @MainActor (_ text: String, _ startBy: Date?) async -> Reason?
     private let postAck: (_ id: String, _ ok: Bool, _ reason: String) -> Void
     private var entries: [String: Entry] = [:]
     private var order: [String] = []
 
-    /// `insert`：交给本机出字流程，执行完返回 true；没打出去返回 false。
+    /// `insert`：交给本机出字流程（带上最晚开始时刻，发按键前它还会再看一次），执行了打字返回 nil；没打返回原因。
     init(isEnabled: @escaping () -> Bool = { RemoteInsert.isReceiveEnabled() },
          isTrusted: @escaping () -> Bool = { AXIsProcessTrusted() },
          now: @escaping () -> Date = Date.init,
-         insert: @escaping @MainActor (String) async -> Bool,
+         insert: @escaping @MainActor (_ text: String, _ startBy: Date?) async -> Reason?,
          postAck: @escaping (_ id: String, _ ok: Bool, _ reason: String) -> Void = RemoteInsertReceiver.postDistributedAck) {
         self.isEnabled = isEnabled
         self.isTrusted = isTrusted
@@ -550,7 +551,7 @@ final class RemoteInsertReceiver {
             // 旧发送端：不带编号、不等回执，照旧打
             CrashLogger.log("[RemoteInsert] received \(request.text.count) chars (no id, no ack)")
             let insert = self.insert
-            Task { @MainActor in _ = await insert(request.text) }
+            Task { @MainActor in _ = await insert(request.text, nil) }
             return
         }
         let tag = String(id.prefix(8))
@@ -577,13 +578,13 @@ final class RemoteInsertReceiver {
         }
         Task { @MainActor in
             // 真开始打的时候再看一次时限：排队这段主线程可能被占住，等轮到时发送端也许已经报了没应答、用户换了输入框。
-            // 出字流程从这里到发出按键是一口气在主线程上跑完的（只有用户按着修饰键时才会等，最多 0.5 秒，在 typingGrace 之内）。
+            // 出字流程里还有一处会等（用户按着修饰键时等松开），它发按键前自己再看一次。
             if self.isPastDeadline(request) {
                 self.finish(id, ok: false, reason: .expired)
                 return
             }
-            let ok = await self.insert(request.text)
-            self.finish(id, ok: ok, reason: ok ? nil : .notTyped)
+            let why = await self.insert(request.text, request.deadline)
+            self.finish(id, ok: why == nil, reason: why)
         }
     }
 

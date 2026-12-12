@@ -28,7 +28,7 @@ final class RemoteInsertAckTests: XCTestCase {
         r.core = RemoteInsertReceiver(
             isEnabled: { r.enabled() },
             isTrusted: { r.trusted },
-            insert: { text in r.typed.append(text); return r.insertResult },
+            insert: { text, _ in r.typed.append(text); return r.insertResult ? nil : .notTyped },
             postAck: { id, ok, reason in
                 DistributedNotificationCenter.default().postNotificationName(
                     Notification.Name(r.ackName), object: nil,
@@ -212,6 +212,23 @@ final class RemoteInsertAckTests: XCTestCase {
         }
     }
 
+    /// 就绪之后送字的路上卡了 2 秒（远端 2 秒后才读到字）：时限仍从远端打就绪行起算，不往后拖。
+    /// 接收端在起跑 3 秒后才就绪，已过「起跑后 3 − 0.5 秒内开始打」：不打，结论是拉起太晚。
+    func testScript_slowInputAfterReady_windowNotExtended() throws {
+        let r = makeReceiver()
+        let marker = FileManager.default.temporaryDirectory.appendingPathComponent("vowky-launch-\(UUID().uuidString)").path
+        addTeardownBlock { try? FileManager.default.removeItem(atPath: marker) }
+        var start = Date.distantFuture
+        r.enabled = { FileManager.default.fileExists(atPath: marker) && Date().timeIntervalSince(start) >= 3.0 }
+        var c = try config(r, present: false, launch: ["/usr/bin/touch", marker])
+        c.typingGrace = 0.5
+        let script = RemoteInsert.remoteScript(id: UUID().uuidString, budget: 7, relaunchBudget: 3, config: c)
+        let result = try runRemote(script, text: "路上卡住的字", before: "{ sleep 2; cat; } | ", started: { start = $0 })
+        pump(0.5)
+        XCTAssertEqual(result.reply, .noAnswer("launched-late"), result.out)
+        XCTAssertEqual(r.typed, [], "送字路上卡住的时间不能把时限往后拖")
+    }
+
     /// 建连慢但接收端在时限内就绪：照常拉起补发打出（扣的只是建连耗时，没多扣）。
     func testScript_slowConnect_readyInTime_typed() throws {
         let r = makeReceiver()
@@ -248,12 +265,13 @@ final class RemoteInsertAckTests: XCTestCase {
     // MARK: - 接收端
 
     private func receiver(enabled: Bool = true, trusted: Bool = true, now: Date = Date(),
-                          insertOK: Bool = true) -> (RemoteInsertReceiver, typed: () -> [String], acks: () -> [String]) {
+                          insertResult: RemoteInsertReceiver.Reason? = nil,
+                          startBys: ((Date?) -> Void)? = nil) -> (RemoteInsertReceiver, typed: () -> [String], acks: () -> [String]) {
         var typed: [String] = []
         var acks: [String] = []
         let core = RemoteInsertReceiver(
             isEnabled: { enabled }, isTrusted: { trusted }, now: { now },
-            insert: { text in typed.append(text); return insertOK },
+            insert: { text, startBy in typed.append(text); startBys?(startBy); return insertResult },
             postAck: { id, ok, reason in acks.append("\(id) \(ok ? 1 : 0) \(reason)") })
         return (core, { typed }, { acks })
     }
@@ -319,7 +337,7 @@ final class RemoteInsertAckTests: XCTestCase {
         var acks: [String] = []
         let core = RemoteInsertReceiver(
             isEnabled: { true }, isTrusted: { true }, now: { clock },
-            insert: { text in typed.append(text); return true },
+            insert: { text, _ in typed.append(text); return nil },
             postAck: { id, ok, reason in acks.append("\(id) \(ok ? 1 : 0) \(reason)") })
         let deadline = clock.addingTimeInterval(1)
         core.handle(["text": "字", "id": "stall", "deadline": NSNumber(value: deadline.timeIntervalSince1970)])
@@ -331,11 +349,32 @@ final class RemoteInsertAckTests: XCTestCase {
 
     func testReceiver_withinDeadline_types() async {
         let now = Date()
-        let (core, typed, acks) = receiver(now: now)
-        core.handle(["text": "字", "id": "ok", "deadline": NSNumber(value: now.timeIntervalSince1970 + 1)])
+        var handedDeadline: Date??
+        let (core, typed, acks) = receiver(now: now, startBys: { handedDeadline = $0 })
+        let deadline = now.addingTimeInterval(1)
+        core.handle(["text": "字", "id": "ok", "deadline": NSNumber(value: deadline.timeIntervalSince1970)])
         await settle()
         XCTAssertEqual(typed(), ["字"])
         XCTAssertEqual(acks(), ["ok 1 -"])
+        XCTAssertEqual(handedDeadline??.timeIntervalSince1970 ?? 0, deadline.timeIntervalSince1970, accuracy: 0.001,
+                       "最晚开始时刻要交给出字流程，它等完修饰键、发按键前还要再看一次")
+    }
+
+    /// 出字流程等修饰键时过了时限（它回 expired）：回执 expired，不算打了。
+    func testReceiver_insertReportsExpired_acksExpired() async {
+        let (core, _, acks) = receiver(insertResult: .expired)
+        core.handle(["text": "字", "id": "mw", "deadline": NSNumber(value: Date().timeIntervalSince1970 + 1)])
+        await settle()
+        XCTAssertEqual(acks(), ["mw 0 expired"])
+    }
+
+    /// 出字流程发按键前那一道：只管转来且带时限的字，本机听写、旧发送端的字不受影响。
+    func testForwardedTooLate_onlyForForwardedWithDeadline() {
+        let now = Date()
+        XCTAssertTrue(TextOutputService.forwardedTooLate(.forwarded(startBy: now.addingTimeInterval(-0.01)), now: now))
+        XCTAssertFalse(TextOutputService.forwardedTooLate(.forwarded(startBy: now.addingTimeInterval(0.5)), now: now))
+        XCTAssertFalse(TextOutputService.forwardedTooLate(.forwarded(startBy: nil), now: now))
+        XCTAssertFalse(TextOutputService.forwardedTooLate(.local, now: now))
     }
 
     /// 接到了但打不了（权限失效）：回失败，不回成功。
@@ -348,7 +387,7 @@ final class RemoteInsertAckTests: XCTestCase {
     }
 
     func testReceiver_insertReportsNotTyped_acksFailure() async {
-        let (core, _, acks) = receiver(insertOK: false)
+        let (core, _, acks) = receiver(insertResult: .notTyped)
         core.handle(["text": "字", "id": "nt"])
         await settle()
         XCTAssertEqual(acks(), ["nt 0 notTyped"])

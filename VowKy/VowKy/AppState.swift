@@ -253,9 +253,13 @@ final class AppState: ObservableObject {
     private func startRemoteInsertReceiver() {
         let receiver = RemoteInsertReceiver(
             isTrusted: { [permissionChecker] in permissionChecker.isAccessibilityGranted() },
-            insert: { [weak self] text in
+            insert: { [weak self] text, startBy in
                 let service = self?.textOutputService ?? TextOutputService()
-                return await service.insertText(text, fromRemoteSender: true) == .done
+                switch await service.insertText(text, source: .forwarded(startBy: startBy)) {
+                case .done: return nil
+                case .expired: return .expired
+                case .failed: return .notTyped
+                }
             }
         )
         remoteInsertReceiver = receiver
