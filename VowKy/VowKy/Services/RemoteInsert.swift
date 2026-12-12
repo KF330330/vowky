@@ -189,14 +189,14 @@ enum RemoteInsert {
 
     /// 远端执行的 JXA。字从标准输入读（UTF-8），不拼进命令行。
     /// 1. ps 看从 `executable` 起的进程在不在（按完整路径比）。
-    /// 2. 在：发一次（带编号和最晚开始打的时刻），等回执；没回执就是没应答，不补发——它在，可能已经打了。
+    /// 2. 在：发一次（带编号和最晚开始打的时刻 = 发出后 presentWindow，总时限封顶），等回执；没回执就是没应答，不补发——它在，可能已经打了。
     /// 3. 不在、也没有别处的 VowKy 在跑：拉起，用同一编号每隔一会儿再发，直到回执或到时限。拉起前它不在，之前没人打过，补发不会重。
     /// 0. 先打就绪行，再读标准输入：字、NUL、发送端到看见就绪行花掉的秒数（见 `scriptInput`）。
     /// 最后一行输出结论（osascript 把脚本最后一个表达式的值打到标准输出）：
     /// `vowky-remote-insert ok|ok relaunched|fail <原因>|noack <原因> ms=<远端耗时>`，见 `parseReply`。
     /// `budget`：从这次 ssh 起跑算最多等多久；`relaunchBudget`：拉起加补发最晚到这次 ssh 起跑后多久（秒）。
-    /// 远端从打出就绪行那一刻起算、扣掉发送端看见它时已花掉的秒数：就绪行传回来的那段只会让时限偏早，
-    /// 字送过来路上卡多久都不会让时限往后拖。
+    /// 这两个时限远端从打出就绪行那一刻起算、扣掉发送端看见它时已花掉的秒数：就绪行传回来的那段只会让时限偏早，
+    /// 字送过来路上卡多久都不会让时限往后拖。presentWindow 是留给接收端开始打的，从发出通知起算。
     /// 注意 JXA 会把名叫 `run` 的函数当入口在脚本跑完后再调一次，脚本里不能有这个名字。
     static func remoteScript(id: String, budget: TimeInterval, relaunchBudget: TimeInterval,
                              config: ScriptConfig = ScriptConfig()) -> String {
@@ -237,7 +237,7 @@ enum RemoteInsert {
         try{var ps=spawn(["/bin/ps","-xo","comm="],true),mine=false,other=false;
         ps.out.split("\n").forEach(function(l){l=l.trim();if(l===C.executable)mine=true;else if(C.otherCopySuffix&&l.endsWith(C.otherCopySuffix))other=true;});
         if(ps.code!==0)r="noack ps-failed";
-        else if(mine){var dl=t0+Math.min(C.presentWindow,budget-C.typingGrace);post(dl);pump(dl+C.typingGrace);r=answer("ok")||"noack present";}
+        else if(mine){var dl=Math.min(now()+C.presentWindow,t0+budget-C.typingGrace);post(dl);pump(dl+C.typingGrace);r=answer("ok")||"noack present";}
         else if(other)r="noack other-copy";
         else{var launched=false;try{launched=spawn(C.launch,false).code===0;}catch(e){}
         if(!launched)r="noack launch-failed";

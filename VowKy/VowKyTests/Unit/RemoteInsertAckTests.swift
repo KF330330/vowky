@@ -115,6 +115,16 @@ final class RemoteInsertAckTests: XCTestCase {
         XCTAssertEqual(r.posts, 1)
     }
 
+    /// 在、但送字路上卡得比「留给它开始打的时间」还久：这段时间从发出通知起算（总时限封顶），照常打出，不判过期。
+    func testScript_receiverPresent_slowInput_stillTyped() throws {
+        let r = makeReceiver()
+        let c = try config(r, present: true)   // presentWindow = 1 秒
+        let script = RemoteInsert.remoteScript(id: UUID().uuidString, budget: 7, relaunchBudget: 4, config: c)
+        let result = try runRemote(script, text: "慢慢送到的字", before: "{ sleep 1.5; cat; } | ")
+        XCTAssertEqual(result.reply, .typed(relaunched: false), result.out)
+        XCTAssertEqual(r.typed, ["慢慢送到的字"])
+    }
+
     /// 在却没确认（接收开关关着）：不补发、不打，结论是没应答；等满时间窗就停。
     func testScript_receiverPresentButSilent_noRepost_noAnswer() throws {
         let r = makeReceiver()
