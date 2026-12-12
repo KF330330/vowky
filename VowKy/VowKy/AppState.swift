@@ -255,7 +255,7 @@ final class AppState: ObservableObject {
             isTrusted: { [permissionChecker] in permissionChecker.isAccessibilityGranted() },
             insert: { [weak self] text in
                 let service = self?.textOutputService ?? TextOutputService()
-                return await service.insertText(text) == .done
+                return await service.insertText(text, fromRemoteSender: true) == .done
             }
         )
         remoteInsertReceiver = receiver
@@ -652,10 +652,7 @@ final class AppState: ObservableObject {
             let autoCopy = UserDefaults.standard.bool(forKey: "autoCopyToClipboard")
             let stopToInsertMs = Int(Date().timeIntervalSince(stoppedAt) * 1000)
             CrashLogger.log("[Recognize] Inserting text, autoCopyToClipboard=\(autoCopy), stop→insert=\(stopToInsertMs)ms")
-            let inserted = await textOutputService?.insertText(finalText, copyToClipboard: autoCopy)
-            if case .failed(let message?)? = inserted {
-                errorMessage = message   // 远程出字没拿到回执：浮窗写明卡在哪一环（字已在剪贴板）
-            }
+            reportOutputFailure(await textOutputService?.insertText(finalText, copyToClipboard: autoCopy))
             backupService?.finalizeAndDelete()
             AnalyticsService.shared.trackRecognition()
             let durationMs = Int((Date().timeIntervalSince(self.recordingStartTime ?? Date())) * 1000)
@@ -875,6 +872,21 @@ final class AppState: ObservableObject {
             || errorMessage == L("appState.error.micZeroManualRestart")
     }
 
+    /// 悬浮窗据此判断：识别出了字、出字却没成时（隔着远程桌面、远端没确认），要把已随识别结果收起的浮窗重新亮出来写明原因。
+    /// 只有设置过远端主机的电脑会出现这种情况；没设置的浮窗行为不变。
+    var isShowingOutputFailure: Bool {
+        guard let errorMessage, let outputFailureMessage else { return false }
+        return errorMessage == outputFailureMessage
+    }
+    private var outputFailureMessage: String?
+
+    /// 出字没成（远程出字没拿到回执，字已在剪贴板）：浮窗写明卡在哪一环。
+    func reportOutputFailure(_ result: TextOutputService.InsertResult?) {
+        guard case .failed(let message?)? = result else { return }
+        outputFailureMessage = message
+        errorMessage = message
+    }
+
     /// 只在空闲窗口重启：录音/识别/录音转写/文件转录进行中一律推迟，
     /// 等 `state` 的 didSet、`endRecordingTranscription()` 或 `endFileTranscription()` 回到空闲时再来一次。
     private func attemptSelfHealIfIdle() {
@@ -1058,10 +1070,7 @@ final class AppState: ObservableObject {
             let finalText = text
             recordRecognitionResult(text: finalText, sourceType: "voice")
             let autoCopy = UserDefaults.standard.bool(forKey: "autoCopyToClipboard")
-            let inserted = await textOutputService?.insertText(finalText, copyToClipboard: autoCopy)
-            if case .failed(let message?)? = inserted {
-                errorMessage = message
-            }
+            reportOutputFailure(await textOutputService?.insertText(finalText, copyToClipboard: autoCopy))
             backup.deleteBackup()
             AnalyticsService.shared.trackRecovery()
             state = .idle

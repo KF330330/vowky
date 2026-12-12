@@ -76,25 +76,24 @@ final class RemoteInsertAckTests: XCTestCase {
         return c
     }
 
-    /// 跑 ssh 会交给远端 shell 的那条命令（本机 /bin/sh），字从标准输入进。主线程在等的时候照常转，接收端才收得到。
-    private func runRemote(_ script: String, text: String) throws -> (reply: RemoteInsert.Reply?, out: String, seconds: TimeInterval) {
-        let p = Process()
-        p.executableURL = URL(fileURLWithPath: "/bin/sh")
-        p.arguments = ["-c", RemoteInsert.sshArguments(host: "test", script: script).last!]
-        let input = Pipe(), output = Pipe()
-        p.standardInput = input
-        p.standardOutput = output
-        p.standardError = FileHandle.nullDevice
-        let exited = expectation(description: "remote script exits")
-        p.terminationHandler = { _ in exited.fulfill() }
+    /// 用生产的 `runCommand` 跑 ssh 会交给远端 shell 的那条命令（换成本机 /bin/sh）：等就绪行、再送字和建连耗时，都和真 ssh 一样。
+    /// `before`：远端命令前面先跑的 shell 片段（如 `sleep 1;` 模拟建连慢）。主线程在等的时候照常转，接收端才收得到。
+    private func runRemote(_ script: String, text: String, before: String = "",
+                           started: ((Date) -> Void)? = nil) throws -> (reply: RemoteInsert.Reply?, out: String, seconds: TimeInterval) {
+        let command = before + RemoteInsert.sshArguments(host: "test", script: script).last!
+        let done = expectation(description: "remote script exits")
         let start = Date()
-        try p.run()
-        input.fileHandleForWriting.write(Data(text.utf8))
-        try input.fileHandleForWriting.close()
-        wait(for: [exited], timeout: 20)
+        started?(start)
+        var result: RemoteInsert.SSHResult?
+        DispatchQueue.global(qos: .userInitiated).async {
+            result = RemoteInsert.runCommand(URL(fileURLWithPath: "/bin/sh"), arguments: ["-c", command], text: text, timeout: 20)
+            done.fulfill()
+        }
+        wait(for: [done], timeout: 25)
         let seconds = Date().timeIntervalSince(start)
-        let out = String(data: output.fileHandleForReading.readDataToEndOfFile(), encoding: .utf8) ?? ""
-        XCTAssertEqual(p.terminationStatus, 0, "osascript 出错：\(out)")
+        let out = result?.stdout ?? ""
+        XCTAssertEqual(result?.status, 0, "osascript 出错：\(out) \(result?.stderr ?? "")")
+        XCTAssertTrue(out.hasPrefix(RemoteInsert.readyLine + "\n"), "远端脚本没先打就绪行：\(out)")
         return (RemoteInsert.parseReply(out), out, seconds)
     }
 
@@ -191,6 +190,44 @@ final class RemoteInsertAckTests: XCTestCase {
         XCTAssertEqual(r.posts, 0)
     }
 
+    /// 建连慢（远端脚本晚 1 秒才跑起来）：拉起加补发的时限仍按发送端起跑算，扣掉建连那 1 秒。
+    /// 接收端在发送端起跑 3 秒后才就绪，已过「起跑后 3 − 0.5 秒内开始打」：不打，结论是拉起太晚
+    /// （不扣建连耗时的话，远端会补发到起跑后约 3.6 秒，把这句迟到地打出来）。
+    func testScript_slowConnect_relaunchWindowCountsFromSenderStart() throws {
+        let r = makeReceiver()
+        let marker = FileManager.default.temporaryDirectory.appendingPathComponent("vowky-launch-\(UUID().uuidString)").path
+        addTeardownBlock { try? FileManager.default.removeItem(atPath: marker) }
+        var start = Date.distantFuture
+        r.enabled = { FileManager.default.fileExists(atPath: marker) && Date().timeIntervalSince(start) >= 3.0 }
+        var c = try config(r, present: false, launch: ["/usr/bin/touch", marker])
+        c.typingGrace = 0.5
+        let script = RemoteInsert.remoteScript(id: UUID().uuidString, budget: 7, relaunchBudget: 3, config: c)
+        let result = try runRemote(script, text: "迟到的字", before: "sleep 1;", started: { start = $0 })
+        pump(0.5)
+        XCTAssertEqual(result.reply, .noAnswer("launched-late"), result.out)
+        XCTAssertTrue(FileManager.default.fileExists(atPath: marker), "照样拉起，下一句能用")
+        XCTAssertEqual(r.typed, [], "过了发送端的时限就不能再打")
+        if !UnattendedRun.isActive {
+            XCTAssertLessThan(result.seconds, 3.5, "远端按发送端起跑算的时限收场")
+        }
+    }
+
+    /// 建连慢但接收端在时限内就绪：照常拉起补发打出（扣的只是建连耗时，没多扣）。
+    func testScript_slowConnect_readyInTime_typed() throws {
+        let r = makeReceiver()
+        let marker = FileManager.default.temporaryDirectory.appendingPathComponent("vowky-launch-\(UUID().uuidString)").path
+        addTeardownBlock { try? FileManager.default.removeItem(atPath: marker) }
+        var start = Date.distantFuture
+        r.enabled = { FileManager.default.fileExists(atPath: marker) && Date().timeIntervalSince(start) >= 1.6 }
+        var c = try config(r, present: false, launch: ["/usr/bin/touch", marker])
+        c.typingGrace = 0.5
+        let script = RemoteInsert.remoteScript(id: UUID().uuidString, budget: 7, relaunchBudget: 3, config: c)
+        let result = try runRemote(script, text: "按时的字", before: "sleep 1;", started: { start = $0 })
+        pump(0.3)
+        XCTAssertEqual(result.reply, .typed(relaunched: true), result.out)
+        XCTAssertEqual(r.typed, ["按时的字"])
+    }
+
     /// 生产的时间窗：接收端在却一直不回，远端脚本也在一句话的上限内收场。
     func testScript_productionWindows_silentReceiver_staysWithinSentenceBudget() throws {
         let r = makeReceiver()
@@ -273,6 +310,23 @@ final class RemoteInsertAckTests: XCTestCase {
         XCTAssertEqual(typed(), [])
         XCTAssertEqual(acks(), ["late 0 expired"])
         XCTAssertEqual(RemoteInsert.parseReply("vowky-remote-insert fail expired ms=5"), .noAnswer("expired"))
+    }
+
+    /// 收到时还在时限内，但主线程被占住、轮到真开始打时已过时限：不打，回 expired（发送端那头已经报没应答了）。
+    func testReceiver_deadlinePassesWhileQueued_doesNotType() async {
+        var clock = Date()
+        var typed: [String] = []
+        var acks: [String] = []
+        let core = RemoteInsertReceiver(
+            isEnabled: { true }, isTrusted: { true }, now: { clock },
+            insert: { text in typed.append(text); return true },
+            postAck: { id, ok, reason in acks.append("\(id) \(ok ? 1 : 0) \(reason)") })
+        let deadline = clock.addingTimeInterval(1)
+        core.handle(["text": "字", "id": "stall", "deadline": NSNumber(value: deadline.timeIntervalSince1970)])
+        clock = deadline.addingTimeInterval(0.5)   // 排队这段主线程卡过了时限
+        await settle()
+        XCTAssertEqual(typed, [])
+        XCTAssertEqual(acks, ["stall 0 expired"])
     }
 
     func testReceiver_withinDeadline_types() async {
@@ -424,6 +478,12 @@ final class RemoteInsertAckTests: XCTestCase {
         XCTAssertEqual(c.launch, ["/usr/bin/open", "-g", "/Applications/VowKy.app"])
         XCTAssertEqual(c.notification, RemoteInsert.notificationName.rawValue)
         XCTAssertEqual(c.ack, RemoteInsert.ackNotificationName.rawValue)
+    }
+
+    /// 送给远端脚本的标准输入：字、NUL、建连耗时；字里万一有 NUL 先去掉，远端按最后一个 NUL 切不会切错。
+    func testScriptInput_textNulStartup() {
+        XCTAssertEqual(RemoteInsert.scriptInput(text: "字", startup: 0.25), Data("字".utf8) + Data([0]) + Data("0.250".utf8))
+        XCTAssertEqual(RemoteInsert.scriptInput(text: "a\0b", startup: -1), Data("ab".utf8) + Data([0]) + Data("0.000".utf8))
     }
 
     func testFailureMessage_onlyForFailures() {

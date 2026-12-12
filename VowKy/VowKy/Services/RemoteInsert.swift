@@ -14,13 +14,16 @@ import ApplicationServices
 /// 两头的约定：
 /// - 发送端每句给一个编号，远端脚本（`remoteScript`）带着编号和「最晚开始打的时刻」发通知，等接收端回执，
 ///   最后一行输出结论（`parseReply`）；ssh 退出码 255 = 连不上。
+/// - 远端脚本先打一行就绪（`readyLine`），发送端这时才把字连同「这次 ssh 到远端就绪花了多久」送过去（`scriptInput`），
+///   远端的各个时限扣掉这段再从拿到字起算：时限按发送端开始发算，不受建连快慢影响，两台的钟也不用对。
 /// - 接收端（`RemoteInsertReceiver`）打完回执 ok，打不了回执失败和原因；同一编号只打一次，重复的照第一次的结果再回。
 /// - 远端 VowKy 不在：远端脚本按路径把它拉起来，同一编号补发到它回执或到时限；它在却没回执，一律不补发（它可能已经打了）。
 /// - 旧接收端不认编号、不回执，照旧打字：新发送端算它没应答；旧发送端不带编号，新接收端照旧打、不回执。
 ///
 /// 两头的设置（偏好，暂无界面）：
-/// - 发送端 `remoteInsert.sshHosts`：ssh 主机名或别名，逗号分隔、按顺序试（如 "studio,studio-ts"）；
-///   空 = 不发送，字放进剪贴板、提示音一声，用户手按 ⌘V（真按键时屏幕共享会先把剪贴板送过去再粘）。
+/// - 发送端 `remoteInsert.sshHosts`：ssh 主机名或别名，逗号分隔、按顺序试（如 "studio,studio-ts"）。
+///   这也是整套远程出字的开关：空（默认）= 不启用，查看器在前台时照旧本机出字，和没有这套功能时一模一样
+///   （`TextOutputService.strategy` 的 `remoteEnabled`）。
 /// - 接收端 `remoteInsert.receive`：true 才接收。默认关：开着时本机任何程序都能经这条通知往前台打字。
 enum RemoteInsert {
     static let notificationName = Notification.Name("com.vowky.remoteInsert")
@@ -160,7 +163,7 @@ enum RemoteInsert {
     static let sentenceBudget: TimeInterval = 8
     /// 远端 VowKy 不在时，拉起加补发最晚到开始发之后这么久；超了就不再自动打（用户可能已换了输入框，迟到的字会打错地方）。
     static let relaunchBudget: TimeInterval = 5
-    /// 交给远端的时限要扣掉的余量：连 ssh、起 osascript、把结论传回来。
+    /// 交给远端的时限要扣掉的余量：把字送过去、把结论传回来、收场（建连和起 osascript 的耗时另外按实测扣，见 `runCommand`）。
     static let sshMargin: TimeInterval = 0.4
     /// 剩下不到这么久就不再试下一台主机。
     static let minHostAttempt: TimeInterval = 2
@@ -188,16 +191,18 @@ enum RemoteInsert {
     /// 1. ps 看从 `executable` 起的进程在不在（按完整路径比）。
     /// 2. 在：发一次（带编号和最晚开始打的时刻），等回执；没回执就是没应答，不补发——它在，可能已经打了。
     /// 3. 不在、也没有别处的 VowKy 在跑：拉起，用同一编号每隔一会儿再发，直到回执或到时限。拉起前它不在，之前没人打过，补发不会重。
+    /// 0. 先打就绪行，再读标准输入：字、NUL、发送端到看见就绪行花掉的秒数（见 `scriptInput`）。
     /// 最后一行输出结论（osascript 把脚本最后一个表达式的值打到标准输出）：
     /// `vowky-remote-insert ok|ok relaunched|fail <原因>|noack <原因> ms=<远端耗时>`，见 `parseReply`。
-    /// `budget`：从脚本开始算最多等多久；`relaunchBudget`：拉起加补发最晚到脚本开始后多久（秒）。
+    /// `budget`：从这次 ssh 起跑算最多等多久；`relaunchBudget`：拉起加补发最晚到这次 ssh 起跑后多久（秒）。
+    /// 远端扣掉建连花掉的秒数，从拿到字起计时。
     /// 注意 JXA 会把名叫 `run` 的函数当入口在脚本跑完后再调一次，脚本里不能有这个名字。
     static func remoteScript(id: String, budget: TimeInterval, relaunchBudget: TimeInterval,
                              config: ScriptConfig = ScriptConfig()) -> String {
         let params: [String: Any] = [
             "id": id, "notification": config.notification, "ack": config.ack,
             "executable": config.executable, "otherCopySuffix": config.otherCopySuffix, "launch": config.launch,
-            "budget": budget, "relaunchBudget": min(relaunchBudget, budget),
+            "ready": readyLine, "budget": budget, "relaunchBudget": min(relaunchBudget, budget),
             "presentWindow": config.presentWindow, "typingGrace": config.typingGrace,
             "repostInterval": config.repostInterval,
         ]
@@ -208,8 +213,12 @@ enum RemoteInsert {
 
     private static let scriptBody = #"""
         function now(){return $.NSDate.date.timeIntervalSince1970;}
-        var t0=now();
-        var text=$.NSString.alloc.initWithDataEncoding($.NSFileHandle.fileHandleWithStandardInput.readDataToEndOfFile,4);
+        var tStart=now();
+        $.NSFileHandle.fileHandleWithStandardOutput.writeData($(C.ready+"\n").dataUsingEncoding(4));
+        var raw=ObjC.unwrap($.NSString.alloc.initWithDataEncoding($.NSFileHandle.fileHandleWithStandardInput.readDataToEndOfFile,4))||"";
+        var cut=raw.lastIndexOf("\u0000"),text=cut<0?raw:raw.slice(0,cut);
+        var used=cut<0?0:Math.max(0,parseFloat(raw.slice(cut+1))||0);
+        var t0=now(),budget=C.budget-used,relaunchBudget=Math.min(C.relaunchBudget-used,budget);
         var center=$.NSDistributedNotificationCenter.defaultCenter;
         var reply=null;
         ObjC.registerSubclass({name:"VowKyRemoteInsertAck",methods:{"ack:":{types:["void",["id"]],implementation:function(n){
@@ -227,14 +236,14 @@ enum RemoteInsert {
         try{var ps=spawn(["/bin/ps","-xo","comm="],true),mine=false,other=false;
         ps.out.split("\n").forEach(function(l){l=l.trim();if(l===C.executable)mine=true;else if(C.otherCopySuffix&&l.endsWith(C.otherCopySuffix))other=true;});
         if(ps.code!==0)r="noack ps-failed";
-        else if(mine){var dl=t0+Math.min(C.presentWindow,C.budget-C.typingGrace);post(dl);pump(dl+C.typingGrace);r=answer("ok")||"noack present";}
+        else if(mine){var dl=t0+Math.min(C.presentWindow,budget-C.typingGrace);post(dl);pump(dl+C.typingGrace);r=answer("ok")||"noack present";}
         else if(other)r="noack other-copy";
         else{var launched=false;try{launched=spawn(C.launch,false).code===0;}catch(e){}
         if(!launched)r="noack launch-failed";
-        else{var last=t0+C.relaunchBudget-C.typingGrace;while(reply===null&&now()<last){post(last);pump(Math.min(last,now()+C.repostInterval));}
-        pump(t0+C.relaunchBudget);r=answer("ok relaunched")||"noack launched-late";}}}
+        else{var last=t0+relaunchBudget-C.typingGrace;while(reply===null&&now()<last){post(last);pump(Math.min(last,now()+C.repostInterval));}
+        pump(t0+relaunchBudget);r=answer("ok relaunched")||"noack launched-late";}}}
         catch(e){r="noack script-error";}
-        "vowky-remote-insert "+r+" ms="+Math.round((now()-t0)*1000);
+        "vowky-remote-insert "+r+" ms="+Math.round((now()-tStart)*1000);
         """#
 
     /// ssh 的参数。远端命令交给远端 shell，脚本整段用单引号包住（脚本里的单引号转成 '\''，正常没有）。
@@ -352,33 +361,113 @@ enum RemoteInsert {
         return .unreachable
     }
 
-    /// 起 ssh，字从标准输入送过去；超过 `timeout` 还没完就停掉它，算超时。
+    /// 远端脚本跑起来后打的第一行：在等标准输入了。
+    static let readyLine = "vowky-remote-ready"
+
+    /// 远端脚本的标准输入：字、NUL、这次 ssh 从起跑到看见就绪行花掉的秒数（听写的字里没有 NUL，有也先去掉）。
+    static func scriptInput(text: String, startup: TimeInterval) -> Data {
+        var data = Data(text.replacingOccurrences(of: "\0", with: "").utf8)
+        data.append(0)
+        data.append(Data(String(format: "%.3f", max(0, startup)).utf8))
+        return data
+    }
+
+    /// 起 ssh 跑远端脚本；超过 `timeout` 还没完就停掉它，算超时。在后台线程跑，不卡主线程。
     static func runSSH(host: String, arguments: [String], text: String, timeout: TimeInterval) async -> SSHResult {
         await withCheckedContinuation { cont in
             DispatchQueue.global(qos: .userInitiated).async {
-                let p = Process()
-                p.executableURL = URL(fileURLWithPath: "/usr/bin/ssh")
-                p.arguments = arguments
-                let input = Pipe(), output = Pipe(), errPipe = Pipe()
-                p.standardInput = input
-                p.standardOutput = output
-                p.standardError = errPipe
-                do { try p.run() } catch {
-                    CrashLogger.log("[RemoteInsert] ssh launch failed: \(error.localizedDescription)")
-                    cont.resume(returning: SSHResult(status: 255, stdout: "", stderr: "", timedOut: false)); return
-                }
-                input.fileHandleForWriting.write(Data(text.utf8))
-                try? input.fileHandleForWriting.close()
-                let deadline = Date().addingTimeInterval(timeout)
-                while p.isRunning && Date() < deadline { usleep(20_000) }
-                if p.isRunning {
-                    p.terminate()
-                    cont.resume(returning: SSHResult(status: -1, stdout: "", stderr: "", timedOut: true)); return
-                }
-                let out = String(data: output.fileHandleForReading.readDataToEndOfFile(), encoding: .utf8) ?? ""
-                let err = String(data: errPipe.fileHandleForReading.readDataToEndOfFile(), encoding: .utf8) ?? ""
-                cont.resume(returning: SSHResult(status: p.terminationStatus, stdout: out, stderr: err, timedOut: false))
+                cont.resume(returning: runCommand(URL(fileURLWithPath: "/usr/bin/ssh"), arguments: arguments,
+                                                  text: text, timeout: timeout))
             }
+        }
+    }
+
+    /// 跑一条远端命令到结束或超时（阻塞，后台线程调；单测用 /bin/sh 跑 ssh 会交给远端 shell 的同一条命令）。
+    /// 看见远端的就绪行才写标准输入：字连同「起跑到这一刻花掉的秒数」一起送（`scriptInput`）。
+    /// `timeout` 从起跑算，管住全程：建连、等就绪、写入都在里面（写入在读输出的线程上做，卡住也不耽误计时）。
+    static func runCommand(_ executable: URL, arguments: [String], text: String, timeout: TimeInterval) -> SSHResult {
+        let p = Process()
+        p.executableURL = executable
+        p.arguments = arguments
+        let input = Pipe(), output = Pipe(), errPipe = Pipe()
+        p.standardInput = input
+        p.standardOutput = output
+        p.standardError = errPipe
+        let start = Date()
+        do { try p.run() } catch {
+            CrashLogger.log("[RemoteInsert] ssh launch failed: \(error.localizedDescription)")
+            return SSHResult(status: 255, stdout: "", stderr: "", timedOut: false)
+        }
+        let collected = CommandOutput(stdin: input.fileHandleForWriting)
+        // 对方先断了时写入只报错：不设的话整个 App 会收到 SIGPIPE 退出
+        _ = fcntl(input.fileHandleForWriting.fileDescriptor, F_SETNOSIGPIPE, 1)
+        let readers = DispatchGroup()
+        let readyMark = Data((readyLine + "\n").utf8)
+        DispatchQueue.global(qos: .userInitiated).async(group: readers) {
+            let handle = output.fileHandleForReading
+            while true {
+                let chunk = handle.availableData
+                if chunk.isEmpty { break }   // 对方关了标准输出（进程结束）
+                if collected.appendOut(chunk, waitingFor: readyMark) {
+                    collected.sendInput(scriptInput(text: text, startup: Date().timeIntervalSince(start)))
+                }
+            }
+        }
+        DispatchQueue.global(qos: .userInitiated).async(group: readers) {
+            collected.setErr(errPipe.fileHandleForReading.readDataToEndOfFile())
+        }
+        let deadline = start.addingTimeInterval(timeout)
+        while p.isRunning && Date() < deadline { usleep(20_000) }
+        if p.isRunning {
+            p.terminate()
+            collected.closeInput()
+            return SSHResult(status: -1, stdout: "", stderr: "", timedOut: true)
+        }
+        collected.closeInput()
+        _ = readers.wait(timeout: .now() + 1)
+        let (out, err) = collected.snapshot()
+        return SSHResult(status: p.terminationStatus, stdout: String(data: out, encoding: .utf8) ?? "",
+                         stderr: String(data: err, encoding: .utf8) ?? "", timedOut: false)
+    }
+
+    /// `runCommand` 几个线程共用的输出缓存和标准输入（只写一次、只关一次）。
+    private final class CommandOutput: @unchecked Sendable {
+        private let lock = NSLock()
+        private var out = Data(), err = Data()
+        private var stdin: FileHandle?
+        private var sawReady = false
+
+        init(stdin: FileHandle) { self.stdin = stdin }
+
+        /// 记下一段标准输出；头一回出现 `mark` 时返回 true（该送标准输入了）。
+        func appendOut(_ chunk: Data, waitingFor mark: Data) -> Bool {
+            lock.lock(); defer { lock.unlock() }
+            out.append(chunk)
+            guard !sawReady, out.range(of: mark) != nil else { return false }
+            sawReady = true
+            return true
+        }
+
+        func setErr(_ data: Data) {
+            lock.lock(); err = data; lock.unlock()
+        }
+
+        /// 写完就关；字多时写入会等远端读，所以在读输出的线程上调，不占计时的那个线程。
+        func sendInput(_ data: Data) {
+            lock.lock(); let handle = stdin; stdin = nil; lock.unlock()
+            guard let handle else { return }
+            try? handle.write(contentsOf: data)
+            try? handle.close()
+        }
+
+        func closeInput() {
+            lock.lock(); let handle = stdin; stdin = nil; lock.unlock()
+            try? handle?.close()
+        }
+
+        func snapshot() -> (Data, Data) {
+            lock.lock(); defer { lock.unlock() }
+            return (out, err)
         }
     }
 }
@@ -478,7 +567,7 @@ final class RemoteInsertReceiver {
         }
         remember(id, .typing)
         CrashLogger.log("[RemoteInsert] received \(request.text.count) chars id=\(tag)")
-        if let deadline = request.deadline, now() > deadline {
+        if isPastDeadline(request) {
             finish(id, ok: false, reason: .expired)
             return
         }
@@ -487,9 +576,20 @@ final class RemoteInsertReceiver {
             return
         }
         Task { @MainActor in
+            // 真开始打的时候再看一次时限：排队这段主线程可能被占住，等轮到时发送端也许已经报了没应答、用户换了输入框。
+            // 出字流程从这里到发出按键是一口气在主线程上跑完的（只有用户按着修饰键时才会等，最多 0.5 秒，在 typingGrace 之内）。
+            if self.isPastDeadline(request) {
+                self.finish(id, ok: false, reason: .expired)
+                return
+            }
             let ok = await self.insert(request.text)
             self.finish(id, ok: ok, reason: ok ? nil : .notTyped)
         }
+    }
+
+    private func isPastDeadline(_ request: Request) -> Bool {
+        guard let deadline = request.deadline else { return false }
+        return now() > deadline
     }
 
     private func finish(_ id: String, ok: Bool, reason: Reason?) {

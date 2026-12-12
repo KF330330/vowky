@@ -443,4 +443,32 @@ final class AppStateTests: XCTestCase {
         XCTAssertEqual(mockBackup.deleteBackupCallCount, 0, "preserve 失败也不删备份，留给下次启动恢复")
         XCTAssertEqual(appState.errorMessage, L("appState.error.recognitionFailed"))
     }
+
+    // MARK: - 出字没成时浮窗重新亮出（只有设置过远端主机的电脑会走到）
+
+    /// 本机出字成功、或别的提示：浮窗按原来的规矩走，不因出字重新亮出。
+    func test27_outputFailure_onlyForFailedOutput() {
+        XCTAssertFalse(appState.isShowingOutputFailure)
+        appState.reportOutputFailure(.done)
+        XCTAssertFalse(appState.isShowingOutputFailure)
+        XCTAssertNil(appState.errorMessage)
+        appState.reportOutputFailure(nil)
+        XCTAssertFalse(appState.isShowingOutputFailure)
+        appState.errorMessage = L("appState.error.recognitionFailed")
+        XCTAssertFalse(appState.isShowingOutputFailure)
+        appState.reportOutputFailure(.failed(message: nil))
+        XCTAssertFalse(appState.isShowingOutputFailure)
+        XCTAssertEqual(appState.errorMessage, L("appState.error.recognitionFailed"))
+    }
+
+    /// 远程出字没送到：提示进浮窗；提示被清掉或换成别的之后就不算了。
+    func test28_outputFailure_showsMessageUntilReplaced() {
+        appState.reportOutputFailure(.failed(message: "studio 上的 VowKy 没应答，字已放进剪贴板"))
+        XCTAssertEqual(appState.errorMessage, "studio 上的 VowKy 没应答，字已放进剪贴板")
+        XCTAssertTrue(appState.isShowingOutputFailure)
+        appState.errorMessage = nil
+        XCTAssertFalse(appState.isShowingOutputFailure)
+        appState.errorMessage = L("appState.error.noVoice")
+        XCTAssertFalse(appState.isShowingOutputFailure)
+    }
 }
