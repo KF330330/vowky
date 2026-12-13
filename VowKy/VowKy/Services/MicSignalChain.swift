@@ -42,6 +42,13 @@ struct MicDigitalZeroDetector {
     private var isReporting = false
     private(set) var hasSeenNonZero = false
 
+    /// 重新计连续全零：不报 `.cleared`、不清「本场见过信号」。
+    /// 换了采集来源后用它重新给新来源 3 s 的判定窗口（见 `AudioRecorder` 的换进程逻辑）。
+    mutating func rearm() {
+        consecutiveZeroSamples = 0
+        isReporting = false
+    }
+
     mutating func ingest(_ samples: [Float]) -> MicDigitalZeroEvent? {
         if let lastNonZero = samples.lastIndex(where: { $0 != 0 }) {
             hasSeenNonZero = true
@@ -65,6 +72,15 @@ struct MicDigitalZeroDetector {
 struct MicSignalChain {
     private(set) var stats: MicCaptureStats
     private var zeroDetector = MicDigitalZeroDetector()
+    /// 最近一批样本里有没有任何非零样本
+    private(set) var lastBatchHadSignal = false
+
+    /// 本场至今是否见过任何非零样本
+    var hasSeenNonZero: Bool { zeroDetector.hasSeenNonZero }
+
+    mutating func rearmZeroDetection() {
+        zeroDetector.rearm()
+    }
 
     init() {
         stats = MicCaptureStats(sampleCount: 0, nonZeroCount: 0, preGainPeak: 0)
@@ -83,6 +99,7 @@ struct MicSignalChain {
         stats.sampleCount += samples.count
         stats.nonZeroCount += nonZero
         stats.preGainPeak = peak
+        lastBatchHadSignal = nonZero > 0
         return zeroDetector.ingest(samples)
     }
 }

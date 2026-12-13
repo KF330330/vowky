@@ -7,6 +7,14 @@ import AVFoundation
 /// 2026-09-02 实锤 AVAudioEngine 的 inputNode 首次绑定存在框架内部锁序反转，会把整个 App 卡死。
 /// 另加看门狗：后端 start/stop 都在控制队列上执行、主线程只做有界等待，超时即放弃该后端
 /// （generation 自增让迟到 buffer 全丢）、换新控制队列，并通过 onWedged 上报。
+///
+/// 录到一半变数字全零时换进程接着录（2026-11-25 微信通话挂断实锤）：系统在 coreaudiod 里给每个用麦克风的
+/// 进程挂一道「麦克风模式」处理（人声突显等）；微信通话开始/挂断重配内置麦时，这道处理会坏成「输入有声、
+/// 输出恒 0」，同一进程里再开采集也复用这道坏的，只有新进程拿到好的。所以本场出现过真实信号后又连续
+/// 3 s 全零，就在不打断本场的前提下把采集挪到 vowky-micd 辅助进程（`helperBackendFactory`），
+/// 新来源出声即判本进程的处理已坏（`MicCaptureRoute`），之后各场直接用辅助进程。新来源仍全零 → 照旧上报全零。
+/// 开场即全零（本场从没出过声）不在这里换：沿用上层「丢弃空录音 / 听写报错 → 重启 App」的原路径。
+/// 等苹果修好这道处理（同一进程挂断后不再恒 0），换进程这块就可以整块拆掉。
 final class AudioRecorder: AudioRecorderProtocol, MicCaptureStatsProviding, MicDigitalZeroReporting {
 
     private var recordedSamples: [Float] = []
@@ -71,6 +79,15 @@ final class AudioRecorder: AudioRecorderProtocol, MicCaptureStatsProviding, MicD
         )
     }()
 
+    // 换进程状态：仅在 processingQueue 上访问，每场 start 重置
+    /// 本场还能不能再换一次进程（换一次置 false，新来源送来真实信号后再置 true，杜绝全零时来回换）
+    private var helperSwapArmed = false
+    private var helperSwapInFlight = false
+    /// 刚换到辅助进程、还没见到它的信号
+    private var awaitingHelperSignal = false
+    /// 本场的目标格式（16 kHz 单声道），换进程时给新后端用
+    private var sessionTargetFormat: AVAudioFormat?
+
     // MARK: - 采集后端与看门狗
 
     typealias BackendFactory = () -> MicCaptureBackend
@@ -104,6 +121,10 @@ final class AudioRecorder: AudioRecorderProtocol, MicCaptureStatsProviding, MicD
     }
 
     private let backendFactory: BackendFactory
+    /// 换进程用的后端工厂（vowky-micd）。nil = 不换：单测默认 nil，绝不在测试里起真辅助进程碰麦克风。
+    private let helperBackendFactory: BackendFactory?
+    /// 进程级的采集路线判定（本进程的系统麦克风处理是否已判坏）
+    private let route: MicCaptureRoute
     private let timeouts: Timeouts
     /// 麦克风授权状态提供者。可注入，好让单测在不碰宿主真实 TCC 状态的前提下跑权限门。
     private let authorizationStatusProvider: () -> AVAuthorizationStatus
@@ -112,8 +133,11 @@ final class AudioRecorder: AudioRecorderProtocol, MicCaptureStatsProviding, MicD
 
     /// lock 保护；活动后端，空闲时 nil
     private var backend: MicCaptureBackend?
-    /// lock 保护；每次 start 与每次 wedge 各 +1。迟到/卡死后端送来的 buffer 靠它甄别丢弃。
+    /// lock 保护；当前后端的代际号。每次 start、每次 wedge、每次换进程都换新号，
+    /// 迟到/卡死/被换下的后端送来的 buffer 靠它甄别丢弃。
     private var generation: UInt64 = 0
+    /// lock 保护；代际号分配器（只增不减），保证换进程时预先发给新后端的号不会和别人撞
+    private var generationCounter: UInt64 = 0
     /// lock 保护；wedge 时整条换新——旧队列上还压着一个永不返回的调用
     private var controlQueue = DispatchQueue(label: "com.vowky.audio.control.0")
     /// lock 保护；卡死对象故意持有不释放（卡死 AVCaptureSession 的 dealloc 可能再阻塞）
@@ -139,8 +163,15 @@ final class AudioRecorder: AudioRecorderProtocol, MicCaptureStatsProviding, MicD
         var value: Bool?
     }
 
+    /// 生产构造点用：辅助进程在包里才给。单测宿主（Debug 构建）里也有这个文件，所以不做成 init 默认值。
+    static var liveHelperBackendFactory: BackendFactory? {
+        HelperProcessMicBackend.isAvailable ? { HelperProcessMicBackend() } : nil
+    }
+
     init(
         backendFactory: @escaping BackendFactory = AudioRecorder.defaultBackendFactory,
+        helperBackendFactory: BackendFactory? = nil,
+        route: MicCaptureRoute = .shared,
         timeouts: Timeouts = Timeouts(),
         authorizationStatusProvider: @escaping () -> AVAuthorizationStatus = {
             AVCaptureDevice.authorizationStatus(for: .audio)
@@ -150,6 +181,8 @@ final class AudioRecorder: AudioRecorderProtocol, MicCaptureStatsProviding, MicD
         }
     ) {
         self.backendFactory = backendFactory
+        self.helperBackendFactory = helperBackendFactory
+        self.route = route
         self.timeouts = timeouts
         self.authorizationStatusProvider = authorizationStatusProvider
         self.accessRequester = accessRequester
@@ -208,21 +241,47 @@ final class AudioRecorder: AudioRecorderProtocol, MicCaptureStatsProviding, MicD
             _ = stopRecording()
         }
 
+        // 本进程的系统麦克风处理之前已判坏 → 这一场直接在辅助进程里采
+        let helperFirst = helperBackendFactory != nil && route.prefersHelper
+        if helperFirst {
+            CrashLogger.log("[Audio] in-process mic chain was judged dead earlier — capturing via helper")
+        }
+
+        // 后端起来之前把本场信号链就位，首个 buffer 就能被统计
+        processingQueue.sync {
+            self.signalChain = MicSignalChain()
+            self.helperSwapArmed = true
+            self.helperSwapInFlight = false
+            self.awaitingHelperSignal = false
+            self.sessionTargetFormat = targetFmt
+        }
+
+        do {
+            try startBackend(helperFirst ? helperBackendFactory! : backendFactory, targetFormat: targetFmt)
+        } catch AudioRecorderError.captureStartFailed(let underlying) where helperFirst {
+            // 辅助进程起不来：退回进程内采集（坏了的话由全零检测与上层原路径兜底），以后也不再优先用它
+            CrashLogger.log("[Audio] helper capture failed to start (\(underlying?.localizedDescription ?? "-")) — falling back to in-process")
+            route.setPrefersHelper(false)
+            try startBackend(backendFactory, targetFormat: targetFmt)
+        }
+    }
+
+    /// 起一个后端并接管为本场的活动后端（带 start 看门狗）。
+    private func startBackend(_ factory: BackendFactory, targetFormat targetFmt: AVAudioFormat) throws {
         lock.lock()
         recordedSamples = []
         _audioLevel = 0
         _isPaused = false
         // 上面「重复 start」收掉旧后端时会写入旧场统计，新场开始后必须重新为 nil
         _lastSessionStats = nil
-        generation += 1
+        generationCounter += 1
+        generation = generationCounter
         let gen = generation
         let queue = controlQueue
-        let newBackend = backendFactory()
+        let newBackend = factory()
         backend = newBackend
         lock.unlock()
-
-        // 后端起来之前把本场信号链就位，首个 buffer 就能被统计
-        processingQueue.sync { self.signalChain = MicSignalChain() }
+        attachFailureReporting(newBackend, generation: gen)
 
         let conversion = ConversionState()
         let box = ErrorBox()
@@ -396,7 +455,8 @@ final class AudioRecorder: AudioRecorderProtocol, MicCaptureStatsProviding, MicD
         CrashLogger.log("[Audio] WATCHDOG: \(phase) timed out after \(timeout)s gen=\(gen) — abandoning backend")
 
         lock.lock()
-        generation += 1
+        generationCounter += 1
+        generation = generationCounter
         abandoned.append(wedgedBackend)
         if backend === wedgedBackend { backend = nil }
         controlQueue = DispatchQueue(label: "com.vowky.audio.control.\(generation)")
@@ -491,9 +551,116 @@ final class AudioRecorder: AudioRecorderProtocol, MicCaptureStatsProviding, MicD
             self.backupService?.appendSamples(samples)
             self.onSamplesCaptured?(samples)
 
+            if self.signalChain?.lastBatchHadSignal == true {
+                self.noteSignalAfterHelperSwap()
+            }
             if let zeroEvent {
                 CrashLogger.log("[Audio] micDigitalZero: \(zeroEvent)")
-                self.onMicDigitalZeroChange?(zeroEvent)
+                if !self.moveCaptureToHelperIfPossible(after: zeroEvent) {
+                    self.onMicDigitalZeroChange?(zeroEvent)
+                }
+            }
+        }
+    }
+
+    // MARK: - 换进程接着录
+
+    /// processingQueue 上调用。本场出过声后又连续全零 → 不上报，改为把采集挪到新的辅助进程；返回是否接手了这次全零。
+    private func moveCaptureToHelperIfPossible(after event: MicDigitalZeroEvent) -> Bool {
+        guard case .detected(let neverHadSignal) = event, !neverHadSignal,
+              helperBackendFactory != nil, helperSwapArmed, !helperSwapInFlight,
+              let targetFmt = sessionTargetFormat else { return false }
+        lock.lock()
+        let current = backend
+        let queue = controlQueue
+        lock.unlock()
+        guard let current else { return false }
+
+        helperSwapArmed = false
+        helperSwapInFlight = true
+        // 给新来源重新计 3 s：它也全零，下一次检测就照常上报
+        signalChain?.rearmZeroDetection()
+        CrashLogger.log("[Audio] mic went digital-zero mid-session — moving capture to a fresh helper process")
+        queue.async { [weak self] in
+            self?.swapToHelper(replacing: current, targetFormat: targetFmt)
+        }
+        return true
+    }
+
+    /// 控制队列上调用：先把辅助进程起好，再原子地换成活动后端，最后收掉旧后端。
+    /// 期间本场可能已经 stop 了——那就把刚起的辅助进程收掉，绝不留一个占着麦克风的进程。
+    private func swapToHelper(replacing old: MicCaptureBackend, targetFormat targetFmt: AVAudioFormat) {
+        guard let factory = helperBackendFactory else { return }
+        lock.lock()
+        let stillCurrent = backend === old
+        generationCounter += 1
+        let newGen = generationCounter
+        lock.unlock()
+        guard stillCurrent else {
+            processingQueue.async { self.helperSwapInFlight = false }
+            return
+        }
+
+        let helper = factory()
+        let conversion = ConversionState()
+        attachFailureReporting(helper, generation: newGen)
+        do {
+            // 新号此刻还不是当前代际：起好之前送来的 buffer 会被丢弃，旧后端照旧在送
+            try helper.start(onBuffer: { [weak self] buffer in
+                self?.handleCaptured(buffer, generation: newGen, state: conversion, targetFormat: targetFmt)
+            })
+        } catch {
+            CrashLogger.log("[Audio] helper swap failed: \(error.localizedDescription) — staying in-process")
+            processingQueue.async { self.helperSwapInFlight = false }
+            return
+        }
+
+        lock.lock()
+        let installed = backend === old
+        if installed {
+            generation = newGen
+            backend = helper
+        }
+        lock.unlock()
+        guard installed else {
+            helper.stop()
+            processingQueue.async { self.helperSwapInFlight = false }
+            return
+        }
+        old.stop()
+        CrashLogger.log("[Audio] capture moved to helper gen=\(newGen)")
+        processingQueue.async {
+            self.helperSwapInFlight = false
+            self.awaitingHelperSignal = true
+        }
+    }
+
+    /// processingQueue 上调用：换过去的辅助进程出声了 → 本场可再换；本进程的系统麦克风处理判坏，之后各场直接用辅助进程。
+    private func noteSignalAfterHelperSwap() {
+        guard awaitingHelperSignal else { return }
+        awaitingHelperSignal = false
+        helperSwapArmed = true
+        if !route.prefersHelper {
+            route.setPrefersHelper(true)
+            CrashLogger.log("[Audio] helper capture has signal — in-process mic chain judged dead; later sessions use the helper")
+            AnalyticsService.shared.track("mic_helper_swap", data: ["result": "signal"])
+        } else {
+            CrashLogger.log("[Audio] helper capture has signal again")
+        }
+    }
+
+    /// 辅助进程后端意外断流（崩了/被杀）时再也不会有 buffer，全零检测看不到——按全零处理。
+    private func attachFailureReporting(_ backend: MicCaptureBackend, generation gen: UInt64) {
+        guard let reporting = backend as? MicCaptureBackendFailureReporting else { return }
+        reporting.onUnexpectedStop = { [weak self] in
+            guard let self else { return }
+            self.processingQueue.async {
+                guard self.isCurrentGeneration(gen), let chain = self.signalChain else { return }
+                let event = MicDigitalZeroEvent.detected(neverHadSignal: !chain.hasSeenNonZero)
+                CrashLogger.log("[Audio] capture backend stopped unexpectedly gen=\(gen)")
+                if !self.moveCaptureToHelperIfPossible(after: event) {
+                    self.onMicDigitalZeroChange?(event)
+                }
             }
         }
     }

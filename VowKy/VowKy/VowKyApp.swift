@@ -18,7 +18,7 @@ struct VowKyApp: App {
     // 主进程不再链接 onnxruntime,活签名保持有效,Sparkle 自更新得以通过 Sequoia/Tahoe 校验。
     @StateObject private var appState = AppState(
         speechRecognizer: RemoteSpeechRecognizer(transport: .shared),
-        audioRecorder: AudioRecorder(),
+        audioRecorder: AudioRecorder(helperBackendFactory: AudioRecorder.liveHelperBackendFactory),
         permissionChecker: RealPermissionChecker(),
         backupService: AudioBackupService(),
         // 听写极速入口（快速模式 opt-in 且 macOS 26+ 才生效，默认标准速度恒本地；lazy sticky，

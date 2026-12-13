@@ -29,6 +29,7 @@ ARCHIVE_PATH="${ARCHIVE_DIR}/VowKy.xcarchive"
 APP_PATH="${APP_DIR}/VowKy.app"
 HELPER_PATH="${APP_PATH}/Contents/Helpers/vowky-transcribe"
 SPEECH_HELPER_PATH="${APP_PATH}/Contents/Helpers/vowky-speechd"
+MIC_HELPER_PATH="${APP_PATH}/Contents/Helpers/vowky-micd"
 DMG_PATH="${DMG_DIR}/${DMG_NAME}"
 NOTARY_UPLOAD_DIR=""
 
@@ -105,6 +106,26 @@ check_helper_signature() {
     log_ok "${label} 签名和 entitlements 验证通过"
 }
 
+# 麦克风采集辅助进程：要麦克风 entitlement（hardened runtime 下没有它采集会被拒），不该有 ONNX 那条。
+check_mic_helper_signature() {
+    local helper_path="$1"
+    local label="$2"
+    local entitlements
+
+    codesign --verify --strict --verbose=4 "$helper_path"
+    entitlements="$(codesign -d --entitlements - "$helper_path" 2>/dev/null || true)"
+    if ! grep -q "com.apple.security.device.audio-input" <<< "$entitlements"; then
+        log_error "${label} 缺少麦克风 entitlement"
+        exit 1
+    fi
+    if grep -q "com.apple.security.cs.allow-unsigned-executable-memory" <<< "$entitlements"; then
+        log_error "${label} 不应包含 ONNX runtime entitlement"
+        exit 1
+    fi
+
+    log_ok "${label} 签名和 entitlements 验证通过"
+}
+
 verify_dmg_contents() {
     local mount_dir
     mount_dir="$(mktemp -d "${TMPDIR:-/tmp}/vowky-dmg.XXXXXX")"
@@ -113,8 +134,10 @@ verify_dmg_contents() {
     check_binary_archs "${mount_dir}/VowKy.app/Contents/MacOS/VowKy" "DMG 内 VowKy 主程序"
     check_binary_archs "${mount_dir}/VowKy.app/Contents/Helpers/vowky-transcribe" "DMG 内 vowky-transcribe helper"
     check_binary_archs "${mount_dir}/VowKy.app/Contents/Helpers/vowky-speechd" "DMG 内 vowky-speechd helper"
+    check_binary_archs "${mount_dir}/VowKy.app/Contents/Helpers/vowky-micd" "DMG 内 vowky-micd helper"
     check_helper_signature "${mount_dir}/VowKy.app/Contents/Helpers/vowky-transcribe" "DMG 内 vowky-transcribe helper"
     check_helper_signature "${mount_dir}/VowKy.app/Contents/Helpers/vowky-speechd" "DMG 内 vowky-speechd helper"
+    check_mic_helper_signature "${mount_dir}/VowKy.app/Contents/Helpers/vowky-micd" "DMG 内 vowky-micd helper"
     check_app_signature "${mount_dir}/VowKy.app" "DMG 内 VowKy.app"
     hdiutil detach "$mount_dir" >/dev/null
     rmdir "$mount_dir"
@@ -257,6 +280,7 @@ log_ok "App 导出到 ${APP_PATH}"
 check_binary_archs "${APP_PATH}/Contents/MacOS/VowKy" "VowKy 主程序"
 check_binary_archs "${HELPER_PATH}" "vowky-transcribe helper"
 check_binary_archs "${SPEECH_HELPER_PATH}" "vowky-speechd helper"
+check_binary_archs "${MIC_HELPER_PATH}" "vowky-micd helper"
 check_binary_archs "${APP_PATH}/Contents/Frameworks/Sparkle.framework/Versions/B/Sparkle" "Sparkle.framework"
 check_binary_archs "${APP_PATH}/Contents/Frameworks/Sparkle.framework/Versions/B/Autoupdate" "Sparkle Autoupdate"
 
@@ -327,12 +351,13 @@ assert_secure_timestamp() {
     exit 1
 }
 
-# 自更新护栏总入口：逐个校验主 app、两个 helper、Sparkle 全部内部组件都带安全时间戳。
+# 自更新护栏总入口：逐个校验主 app、三个 helper、Sparkle 全部内部组件都带安全时间戳。
 verify_secure_timestamps_bundle() {
     log_info "校验安全时间戳(自更新必需)..."
     assert_secure_timestamp "${APP_PATH}" "VowKy.app"
     assert_secure_timestamp "${SPEECH_HELPER_PATH}" "vowky-speechd"
     assert_secure_timestamp "${HELPER_PATH}" "vowky-transcribe"
+    assert_secure_timestamp "${MIC_HELPER_PATH}" "vowky-micd"
     # Sparkle 内部组件(与 sign_sparkle_internals 同一清单)
     while IFS= read -r item; do
         [ -e "$item" ] && assert_secure_timestamp "$item" "$(basename "$item")"
@@ -358,6 +383,11 @@ sign_speech_helper() {
     codesign_timestamped --force --sign "${SIGN_IDENTITY}" --options runtime --entitlements "${VOWKY_DIR}/VowKySpeechHelper.entitlements" "${SPEECH_HELPER_PATH}"
 }
 
+sign_mic_helper() {
+    # 麦克风采集辅助进程：要麦克风 entitlement，不碰 ONNX。
+    codesign_timestamped --force --sign "${SIGN_IDENTITY}" --options runtime --entitlements "${VOWKY_DIR}/VowKyMicHelper.entitlements" "${MIC_HELPER_PATH}"
+}
+
 sign_sparkle_internals() {
     # Sparkle 内嵌的 XPC 服务/辅助 app 必须带 Developer ID + matching team ID，
     # 否则 Sequoia/Tahoe 上进度代理(Updater.app)的 XPC 连接会因 team ID 不匹配失败。
@@ -372,10 +402,11 @@ sign_sparkle_internals() {
     done
 }
 
-# 由内到外签名：Sparkle 内部 → 两个 helper → 主 app。Sparkle 内部不再受 NOTARIZE 门控。
+# 由内到外签名：Sparkle 内部 → 三个 helper → 主 app。Sparkle 内部不再受 NOTARIZE 门控。
 sign_sparkle_internals
 sign_speech_helper
 sign_transcribe_helper
+sign_mic_helper
 sign_main_app
 log_ok "代码签名完成"
 
@@ -385,6 +416,7 @@ verify_secure_timestamps_bundle
 # 验证签名
 check_helper_signature "${HELPER_PATH}" "vowky-transcribe helper"
 check_helper_signature "${SPEECH_HELPER_PATH}" "vowky-speechd helper"
+check_mic_helper_signature "${MIC_HELPER_PATH}" "vowky-micd helper"
 check_app_signature "${APP_PATH}" "VowKy.app"
 
 # ============================================================
@@ -449,10 +481,12 @@ if [ "$NOTARIZE" = true ]; then
     log_info "重新签名并验证 stapled App..."
     sign_speech_helper
     sign_transcribe_helper
+    sign_mic_helper
     sign_main_app
     xcrun stapler validate "${APP_PATH}"
     check_helper_signature "${HELPER_PATH}" "stapled vowky-transcribe helper"
     check_helper_signature "${SPEECH_HELPER_PATH}" "stapled vowky-speechd helper"
+    check_mic_helper_signature "${MIC_HELPER_PATH}" "stapled vowky-micd helper"
     check_app_signature "${APP_PATH}" "stapled VowKy.app"
 fi
 

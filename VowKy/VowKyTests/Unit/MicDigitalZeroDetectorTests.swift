@@ -32,6 +32,18 @@ final class MicDigitalZeroDetectorTests: XCTestCase {
         XCTAssertEqual(detector.ingest(zeros(1)), .detected(neverHadSignal: false))
     }
 
+    func test04b_rearm_afterDetected_needsAnotherFullWindow_noCleared() {
+        // 换了采集来源后重新计 3 s：不报 cleared，见过信号的记忆保留
+        var detector = MicDigitalZeroDetector()
+        XCTAssertNil(detector.ingest([0.2]))
+        XCTAssertEqual(detector.ingest(zeros(48_000)), .detected(neverHadSignal: false))
+        detector.rearm()
+        XCTAssertNil(detector.ingest(zeros(47_999)), "重新计时后不到 3 s 不报")
+        XCTAssertEqual(detector.ingest(zeros(1)), .detected(neverHadSignal: false))
+        detector.rearm()
+        XCTAssertNil(detector.ingest([0.1]), "重新计时后来了信号：本来就没在告警，不报 cleared")
+    }
+
     func test04_trailingZerosOfSignalBuffer_countTowardRun() {
         // 有声 buffer 末尾的零也算进连续零：1 000 + 47 000 = 48 000
         var detector = MicDigitalZeroDetector()

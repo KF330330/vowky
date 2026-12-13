@@ -56,6 +56,11 @@ targets:
         copy:
           destination: wrapper
           subpath: Contents/Helpers
+      - target: VowKyMicHelper
+        embed: true
+        copy:
+          destination: wrapper
+          subpath: Contents/Helpers
       - sdk: Accelerate.framework
       - sdk: Foundation.framework
       - sdk: AVFoundation.framework
@@ -192,3 +197,30 @@ targets:
       - sdk: Accelerate.framework
       - sdk: Foundation.framework
       - sdk: AVFoundation.framework
+
+  # 麦克风采集辅助进程（按需起，一场采集一个进程）：录到一半系统给 VowKy 进程的麦克风处理坏成全零时，
+  # 主 app 起它接着采（新进程拿到新的一道系统处理）。stdout 送音频帧，stdin 关闭即停（见 MicHelperWire）。
+  VowKyMicHelper:
+    type: tool
+    platform: macOS
+    sources:
+      - path: VowKyMicHelper                            # main.swift
+      - path: VowKy/Services/MicCaptureBackend.swift    # 与主 app 同一份采集代码
+      - path: VowKy/Services/IPC/MicHelperWire.swift    # 共享线协议(主 app 也用)
+      - path: VowKy/Services/CrashLogger.swift
+    settings:
+      base:
+        PRODUCT_NAME: vowky-micd
+        CODE_SIGN_IDENTITY: "Apple Development"
+        DEVELOPMENT_TEAM: "M7T6PJ8YJZ"
+        ENABLE_HARDENED_RUNTIME: YES
+        CODE_SIGN_ENTITLEMENTS: VowKyMicHelper.entitlements
+        MACOSX_DEPLOYMENT_TARGET: "13.0"
+    entitlements:
+      path: VowKyMicHelper.entitlements
+      properties:
+        com.apple.security.device.audio-input: true
+    dependencies:
+      - sdk: Foundation.framework
+      - sdk: AVFoundation.framework
+      - sdk: CoreMedia.framework
