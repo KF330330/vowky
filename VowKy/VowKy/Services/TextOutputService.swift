@@ -174,6 +174,24 @@ final class TextOutputService {
         return (keyDown, keyUp)
     }
 
+    static let commandKeyCode: CGKeyCode = 0x37 // 左 ⌘
+    static let vKeyCode: CGKeyCode = 0x09
+
+    /// 粘贴用的一组合成按键，照人手按 ⌘V 的样子有始有终：⌘ 按下、V 按下、V 松开、⌘ 松开（最后这下显式清空 flags）。
+    /// 只发带 ⌘ 标记的 V 两下时，系统会据标记把左 ⌘ 记成按下，却再也等不到它松开：有真键盘鼠标的电脑下一次真按键就冲掉了，
+    /// 没接任何输入设备的 Mac（远程出字的接收端）两层修饰键状态一直停在 ⌘，点哪都成了 ⌘+点击（2026-12-14 Studio 实测）。
+    static func makePasteEvents(source: CGEventSource?) -> [CGEvent?] {
+        func key(_ code: CGKeyCode, down: Bool, flags: CGEventFlags) -> CGEvent? {
+            let event = CGEvent(keyboardEventSource: source, virtualKey: code, keyDown: down)
+            event?.flags = flags
+            return event
+        }
+        return [key(commandKeyCode, down: true, flags: .maskCommand),
+                key(vKeyCode, down: true, flags: .maskCommand),
+                key(vKeyCode, down: false, flags: .maskCommand),
+                key(commandKeyCode, down: false, flags: [])]
+    }
+
     /// Insert text via clipboard paste (Cmd+V). Saves and restores original clipboard content.
     /// Used for Electron/Chromium apps where CGEvent Unicode simulation causes duplication.
     private func insertViaClipboard(_ text: String, keepInClipboard: Bool = false) {
@@ -184,14 +202,14 @@ final class TextOutputService {
         pb.setString(text, forType: .string)
         let changeCountAfterSet = pb.changeCount
 
-        // Simulate Cmd+V
         let source = CGEventSource(stateID: .hidSystemState)
-        let vDown = CGEvent(keyboardEventSource: source, virtualKey: 0x09, keyDown: true) // 'v' key
-        vDown?.flags = .maskCommand
-        post(vDown)
-        let vUp = CGEvent(keyboardEventSource: source, virtualKey: 0x09, keyDown: false)
-        vUp?.flags = .maskCommand
-        post(vUp)
+        Self.makePasteEvents(source: source).forEach(post)
+        // 发完稍后记一笔系统里还亮着的修饰键（正常应为 none），⌘ 再卡住时日志里直接看得到
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.2) {
+            let hid = CGEventSource.flagsState(.hidSystemState), combined = CGEventSource.flagsState(.combinedSessionState)
+            let left = hid.union(combined).intersection(ModifierReleaseWaiter.relevant)
+            CrashLogger.log("[TextOutput] Electron path: modifiers 0.2s after ⌘V \(left.isEmpty ? "none" : "STILL SET") hid=0x\(String(hid.rawValue, radix: 16)) combined=0x\(String(combined.rawValue, radix: 16))")
+        }
 
         // If keepInClipboard is true, skip restoring — let user paste again elsewhere
         guard !keepInClipboard else {
