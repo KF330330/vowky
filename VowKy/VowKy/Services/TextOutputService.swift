@@ -4,6 +4,13 @@ import AppKit
 
 final class TextOutputService {
 
+    /// 合成按键真正发出去的那一步。缺省发进系统事件流；单测换成记录器，核粘贴实际发出了哪些事件。
+    private let poster: (CGEvent) -> Void
+
+    init(poster: ((CGEvent) -> Void)? = nil) {
+        self.poster = poster ?? Self.postToSystem
+    }
+
     /// 出字方式，按前台程序选（见 `strategy(bundleId:isElectron:focus:)`）。
     enum Strategy: Equatable {
         /// 原生 App：CGEvent 合成 Unicode 按键，不碰剪贴板。
@@ -152,12 +159,17 @@ final class TextOutputService {
         }
     }
 
-    /// 合成按键的出口。单测宿主里只发给本进程，不进系统事件流（理由见 TestHostSandbox）；生产照旧。
     private func post(_ event: CGEvent?) {
+        guard let event else { return }
+        poster(event)
+    }
+
+    /// 合成按键的出口。单测宿主里只发给本进程，不进系统事件流（理由见 TestHostSandbox）；生产照旧。
+    private static func postToSystem(_ event: CGEvent) {
         if TestHostSandbox.isActive {
-            event?.postToPid(ProcessInfo.processInfo.processIdentifier)
+            event.postToPid(ProcessInfo.processInfo.processIdentifier)
         } else {
-            event?.post(tap: .cghidEventTap)
+            event.post(tap: .cghidEventTap)
         }
     }
 
@@ -180,21 +192,24 @@ final class TextOutputService {
     /// 粘贴用的一组合成按键，照人手按 ⌘V 的样子有始有终：⌘ 按下、V 按下、V 松开、⌘ 松开（最后这下显式清空 flags）。
     /// 只发带 ⌘ 标记的 V 两下时，系统会据标记把左 ⌘ 记成按下，却再也等不到它松开：有真键盘鼠标的电脑下一次真按键就冲掉了，
     /// 没接任何输入设备的 Mac（远程出字的接收端）两层修饰键状态一直停在 ⌘，点哪都成了 ⌘+点击（2026-12-14 Studio 实测）。
-    static func makePasteEvents(source: CGEventSource?) -> [CGEvent?] {
+    /// 四下有一下建不出来就整组不要（返回 nil），免得发了 ⌘ 按下却没有松开。
+    static func makePasteEvents(source: CGEventSource?) -> [CGEvent]? {
         func key(_ code: CGKeyCode, down: Bool, flags: CGEventFlags) -> CGEvent? {
             let event = CGEvent(keyboardEventSource: source, virtualKey: code, keyDown: down)
             event?.flags = flags
             return event
         }
-        return [key(commandKeyCode, down: true, flags: .maskCommand),
-                key(vKeyCode, down: true, flags: .maskCommand),
-                key(vKeyCode, down: false, flags: .maskCommand),
-                key(commandKeyCode, down: false, flags: [])]
+        guard let commandDown = key(commandKeyCode, down: true, flags: .maskCommand),
+              let vDown = key(vKeyCode, down: true, flags: .maskCommand),
+              let vUp = key(vKeyCode, down: false, flags: .maskCommand),
+              let commandUp = key(commandKeyCode, down: false, flags: []) else { return nil }
+        return [commandDown, vDown, vUp, commandUp]
     }
 
     /// Insert text via clipboard paste (Cmd+V). Saves and restores original clipboard content.
     /// Used for Electron/Chromium apps where CGEvent Unicode simulation causes duplication.
-    private func insertViaClipboard(_ text: String, keepInClipboard: Bool = false) {
+    /// 不是 private：单测直接调它、经 `poster` 记下实际发出的事件。
+    func insertViaClipboard(_ text: String, keepInClipboard: Bool = false) {
         let pb = NSPasteboard.general
         let saved = pb.string(forType: .string)
 
@@ -202,13 +217,19 @@ final class TextOutputService {
         pb.setString(text, forType: .string)
         let changeCountAfterSet = pb.changeCount
 
-        let source = CGEventSource(stateID: .hidSystemState)
-        Self.makePasteEvents(source: source).forEach(post)
-        // 发完稍后记一笔系统里还亮着的修饰键（正常应为 none），⌘ 再卡住时日志里直接看得到
+        guard let events = Self.makePasteEvents(source: CGEventSource(stateID: .hidSystemState)) else {
+            CrashLogger.log("[TextOutput] Electron path: could not create ⌘V events, nothing posted; text left in clipboard")
+            return
+        }
+        events.forEach(post)
+        // 发完稍后记一笔系统里还亮着的修饰键（两层的标记和左 ⌘ 按下表，正常应为 none），⌘ 再卡住时日志里直接看得到
         DispatchQueue.main.asyncAfter(deadline: .now() + 0.2) {
             let hid = CGEventSource.flagsState(.hidSystemState), combined = CGEventSource.flagsState(.combinedSessionState)
             let left = hid.union(combined).intersection(ModifierReleaseWaiter.relevant)
-            CrashLogger.log("[TextOutput] Electron path: modifiers 0.2s after ⌘V \(left.isEmpty ? "none" : "STILL SET") hid=0x\(String(hid.rawValue, radix: 16)) combined=0x\(String(combined.rawValue, radix: 16))")
+            let commandDown = [CGEventSourceStateID.hidSystemState, .combinedSessionState]
+                .contains { CGEventSource.keyState($0, key: Self.commandKeyCode) }
+            let still = !left.isEmpty || commandDown
+            CrashLogger.log("[TextOutput] Electron path: modifiers 0.2s after ⌘V \(still ? "STILL SET" : "none") hid=0x\(String(hid.rawValue, radix: 16)) combined=0x\(String(combined.rawValue, radix: 16)) leftCommandDown=\(commandDown)")
         }
 
         // If keepInClipboard is true, skip restoring — let user paste again elsewhere
