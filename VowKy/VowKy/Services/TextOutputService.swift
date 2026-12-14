@@ -210,6 +210,11 @@ final class TextOutputService {
     /// Used for Electron/Chromium apps where CGEvent Unicode simulation causes duplication.
     /// 不是 private：单测直接调它、经 `poster` 记下实际发出的事件。
     func insertViaClipboard(_ text: String, keepInClipboard: Bool = false) {
+        // 先把 ⌘V 这组事件建好：建不出来就什么都不发、剪贴板也不碰（字在历史记录里）
+        guard let events = Self.makePasteEvents(source: CGEventSource(stateID: .hidSystemState)) else {
+            CrashLogger.log("[TextOutput] Electron path: could not create ⌘V events, nothing posted, clipboard untouched")
+            return
+        }
         let pb = NSPasteboard.general
         let saved = pb.string(forType: .string)
 
@@ -217,10 +222,6 @@ final class TextOutputService {
         pb.setString(text, forType: .string)
         let changeCountAfterSet = pb.changeCount
 
-        guard let events = Self.makePasteEvents(source: CGEventSource(stateID: .hidSystemState)) else {
-            CrashLogger.log("[TextOutput] Electron path: could not create ⌘V events, nothing posted; text left in clipboard")
-            return
-        }
         events.forEach(post)
         // 发完稍后记一笔系统里还亮着的修饰键（两层的标记和左 ⌘ 按下表，正常应为 none），⌘ 再卡住时日志里直接看得到
         DispatchQueue.main.asyncAfter(deadline: .now() + 0.2) {
