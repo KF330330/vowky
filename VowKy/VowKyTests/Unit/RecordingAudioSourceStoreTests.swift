@@ -20,18 +20,18 @@ final class RecordingAudioSourceStoreTests: XCTestCase {
         super.tearDown()
     }
 
-    func test01_unset_defaultsToMicrophone() {
-        XCTAssertEqual(RecordingAudioSourceStore.load(defaults: defaults), .microphone)
+    func test01_unset_defaultsToMixed() {
+        XCTAssertEqual(RecordingAudioSourceStore.load(defaults: defaults), .mixed)
     }
 
-    func test02_invalidValue_defaultsToMicrophone() {
+    func test02_invalidValue_defaultsToMixed() {
         defaults.set("loopback", forKey: RecordingAudioSourceStore.Keys.source)
-        XCTAssertEqual(RecordingAudioSourceStore.load(defaults: defaults), .microphone)
+        XCTAssertEqual(RecordingAudioSourceStore.load(defaults: defaults), .mixed)
     }
 
-    func test03_nonStringValue_defaultsToMicrophone() {
+    func test03_nonStringValue_defaultsToMixed() {
         defaults.set(42, forKey: RecordingAudioSourceStore.Keys.source)
-        XCTAssertEqual(RecordingAudioSourceStore.load(defaults: defaults), .microphone)
+        XCTAssertEqual(RecordingAudioSourceStore.load(defaults: defaults), .mixed)
     }
 
     func test04_saveLoadRoundTrip_allCases() {

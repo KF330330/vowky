@@ -24,9 +24,16 @@ enum RecordingAudioSource: String, CaseIterable {
     }
 }
 
-/// 音频来源选择的持久化。系统声音依赖 macOS 14.4+ 的 process tap,
-/// 低版本没有这条链路,读取时恒退回麦克风(即使偏好里存着别的值)。
+/// 音频来源选择的持久化。设置页与录音窗口菜单共用这一份,没选过时默认麦克风＋系统声音。
+/// 系统声音依赖 macOS 14.4+ 的 process tap,低版本没有这条链路,
+/// 读取时恒退回麦克风(即使偏好里存着别的值)。
 enum RecordingAudioSourceStore {
+
+    static let defaultSource: RecordingAudioSource = .mixed
+
+    /// 用户改了来源(object = 新来源的 rawValue)。只在写真实偏好时发:
+    /// 设置页和录音窗口可能同时开着,靠它互相跟上。
+    static let didChangeNotification = Notification.Name("com.vowky.recording.audioSourceDidChange")
 
     enum Keys {
         static let source = "recording.audioSource"
@@ -36,12 +43,15 @@ enum RecordingAudioSourceStore {
         guard #available(macOS 14.4, *) else { return .microphone }
         guard let raw = defaults.string(forKey: Keys.source),
               let source = RecordingAudioSource(rawValue: raw) else {
-            return .microphone
+            return defaultSource
         }
         return source
     }
 
     static func save(_ source: RecordingAudioSource, defaults: UserDefaults = .standard) {
         defaults.set(source.rawValue, forKey: Keys.source)
+        if defaults === UserDefaults.standard {
+            NotificationCenter.default.post(name: didChangeNotification, object: source.rawValue)
+        }
     }
 }

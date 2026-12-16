@@ -198,6 +198,7 @@ struct SettingsView: View {
     @State private var urlCookieSource: String = UserDefaults.standard.string(forKey: FileTranscriptionViewModel.cookieSourceDefaultsKey) ?? "none"
     @State private var urlSubtitlePriority: String = UserDefaults.standard.string(forKey: FileTranscriptionViewModel.subtitlePriorityDefaultsKey) ?? "all"
     @State private var speechSpeedMode: SpeechSpeedMode = SpeechEngineConfigStore.loadSpeedMode()
+    @State private var recordingAudioSource: RecordingAudioSource = RecordingAudioSourceStore.load()
     @State private var automaticUpdateChecks: Bool = {
         let defaults = UserDefaults.standard
         if defaults.object(forKey: VowKyApp.automaticUpdateChecksDefaultsKey) == nil {
@@ -287,6 +288,30 @@ struct SettingsView: View {
                         SpeechEngineConfigStore.saveSpeedMode(newValue)
                     }
                     Text(loc.string("settings.speechMode.hint"))
+                        .font(.caption)
+                        .foregroundColor(.secondary)
+                        .fixedSize(horizontal: false, vertical: true)
+                }
+            }
+
+            // 录音来源：与录音窗口里的来源菜单是同一个选项。系统声音要 macOS 14.4+，低版本整区隐藏。
+            if #available(macOS 14.4, *) {
+                Section(loc.string("settings.section.recording")) {
+                    Picker(loc.string("settings.recording.source"), selection: $recordingAudioSource) {
+                        ForEach(RecordingAudioSource.allCases, id: \.self) { source in
+                            Text(loc.string(source.localizationKey)).tag(source)
+                        }
+                    }
+                    .onChange(of: recordingAudioSource) { newValue in
+                        // 录音窗口改过来的那次不用再存一遍
+                        if newValue != RecordingAudioSourceStore.load() {
+                            RecordingAudioSourceStore.save(newValue)
+                        }
+                    }
+                    .onReceive(NotificationCenter.default.publisher(for: RecordingAudioSourceStore.didChangeNotification)) { _ in
+                        recordingAudioSource = RecordingAudioSourceStore.load()
+                    }
+                    Text(loc.string("settings.recording.source.hint"))
                         .font(.caption)
                         .foregroundColor(.secondary)
                         .fixedSize(horizontal: false, vertical: true)

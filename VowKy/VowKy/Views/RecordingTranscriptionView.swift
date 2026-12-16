@@ -200,7 +200,7 @@ struct RecordingTranscriptionView: View {
                     Button {
                         viewModel.setAudioSource(source)
                     } label: {
-                        if source == viewModel.audioSource {
+                        if source == viewModel.displayedAudioSource {
                             Label(loc.string(source.localizationKey), systemImage: "checkmark")
                         } else {
                             Text(loc.string(source.localizationKey))
@@ -209,9 +209,9 @@ struct RecordingTranscriptionView: View {
                 }
             } label: {
                 HStack(spacing: 4) {
-                    Image(systemName: viewModel.audioSource.symbolName)
+                    Image(systemName: viewModel.displayedAudioSource.symbolName)
                         .font(.system(size: 10, weight: .semibold))
-                    Text(loc.string(viewModel.audioSource.localizationKey))
+                    Text(loc.string(viewModel.displayedAudioSource.localizationKey))
                         .font(.system(size: 11, weight: .semibold))
                 }
                 .foregroundColor(TranscriptionTheme.accentDark)

@@ -107,10 +107,15 @@ final class RecordingTranscriptionViewModel: ObservableObject {
 
     // MARK: 音频来源
 
-    /// 录音来源选择（麦克风 / 系统声音 / 两者混合）。macOS<14.4 恒为麦克风。
+    /// 下一次录音用的来源（麦克风 / 系统声音 / 两者混合），设置页或本窗口菜单改。macOS<14.4 恒为麦克风。
     @Published private(set) var audioSource: RecordingAudioSource = RecordingAudioSourceStore.load()
     /// 本次会话的来源快照（start 时定格，埋点用；录音中改来源无效）。
     private var activeAudioSource: RecordingAudioSource = .microphone
+    /// 窗口上显示的来源：录音中显示本场实际在录的（设置页此时改的是下一场）。
+    var displayedAudioSource: RecordingAudioSource {
+        isActivelyRecording ? activeAudioSource : audioSource
+    }
+    private var audioSourceCancellable: AnyCancellable?
     /// 按来源产出本次会话的 recorder。测试注入具体 recorder 时工厂恒返该实例（DI 红线）。
     private let recorderFactory: (RecordingAudioSource) -> AudioRecorderProtocol
     /// 系统声音路连续 ≥10s 全零时为 true，收到非零样本自动消退。
@@ -307,6 +312,11 @@ final class RecordingTranscriptionViewModel: ObservableObject {
         self.analyzerFinalPassFactory = analyzerFinalPassFactory ?? { nil }
         // 同上 DI 红线：默认惰性恒 nil；生产端显式注入 liveAnalyzerAutoFinalPassProvider。
         self.analyzerAutoFinalPassProvider = analyzerAutoFinalPassProvider ?? { nil }
+        // 窗口开着时在设置页改了来源要跟上；录音中也收，本场按 start 时的快照走，不受影响
+        audioSourceCancellable = NotificationCenter.default
+            .publisher(for: RecordingAudioSourceStore.didChangeNotification)
+            .compactMap { ($0.object as? String).flatMap(RecordingAudioSource.init(rawValue:)) }
+            .sink { [weak self] source in self?.audioSource = source }
     }
 
     /// 生产用 auto 模式终稿上下文——快速模式下的唯一极速终稿入口

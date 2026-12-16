@@ -614,6 +614,11 @@
 "recording.note.autoMixedKeptLocal" = "检测到多语言混说，本次使用本地引擎文稿";
 "diarization.note.subtitleSource" = "已用平台字幕，未做说话人分离";
 
+/* ===== Recording source setting (2026-12-16) ===== */
+"settings.section.recording" = "录音窗口";
+"settings.recording.source" = "录音来源";
+"settings.recording.source.hint" = "麦克风：录周围的声音。系统声音：只录电脑里播放的声音，戴耳机也能录到。从下一次录音开始生效，录音窗口里也能改。";
+
 /* ===== Recognition speed mode (2026-08-04) ===== */
 "settings.section.speechMode" = "识别速度";
 "settings.speechMode.picker" = "引擎模式";

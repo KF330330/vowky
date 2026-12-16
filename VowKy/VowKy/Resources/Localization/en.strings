@@ -614,6 +614,11 @@
 "recording.note.autoMixedKeptLocal" = "Mixed languages detected; local engine transcript used for this recording";
 "diarization.note.subtitleSource" = "Platform subtitles used; no speaker separation";
 
+/* ===== Recording source setting (2026-12-16) ===== */
+"settings.section.recording" = "Recording Window";
+"settings.recording.source" = "Audio source";
+"settings.recording.source.hint" = "Microphone: records the sound around you. System Audio: records only what your Mac is playing, even with headphones on. Takes effect from the next recording; you can also change it in the recording window.";
+
 /* ===== Recognition speed mode (2026-08-04) ===== */
 "settings.section.speechMode" = "Recognition Speed";
 "settings.speechMode.picker" = "Engine mode";

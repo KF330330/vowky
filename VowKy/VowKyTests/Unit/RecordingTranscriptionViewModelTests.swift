@@ -881,6 +881,34 @@ final class RecordingTranscriptionViewModelTests: XCTestCase {
         viewModel.cancel()
     }
 
+    func testSourceChangedInSettingsAppliesToNextRecordingOnly() async throws {
+        var requestedSources: [RecordingAudioSource] = []
+        let recorder = mockRecorder!
+        let viewModel = makeViewModel(recorderFactory: { source in
+            requestedSources.append(source)
+            return recorder
+        })
+        viewModel.setAudioSource(.microphone, persist: false)
+        viewModel.start()
+        try await waitUntil("recording starts") { viewModel.state == .recording }
+
+        // 录音中在设置页改（直接发通知，不写真实偏好）
+        NotificationCenter.default.post(
+            name: RecordingAudioSourceStore.didChangeNotification, object: RecordingAudioSource.system.rawValue
+        )
+        XCTAssertEqual(viewModel.displayedAudioSource, .microphone, "本场还在录麦克风，窗口不能显示成别的")
+
+        viewModel.cancel()
+        XCTAssertEqual(viewModel.displayedAudioSource, .system)
+        try await waitUntil("can restart") { viewModel.canStart }
+        viewModel.start()
+        try await waitUntil("second recording starts") { viewModel.state == .recording }
+        XCTAssertEqual(requestedSources, [.microphone, .system])
+        XCTAssertEqual(viewModel.displayedAudioSource, .system)
+
+        viewModel.cancel()
+    }
+
     func testInjectedRecorderDisablesSourceFactory() async throws {
         // DI 红线：注入了具体 recorder（未注入工厂）时来源选择失效，既有 VM 测试因此保持密闭
         let viewModel = makeViewModel()
