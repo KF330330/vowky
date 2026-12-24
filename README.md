@@ -6,7 +6,7 @@
 
 <p align="center">
   <b>macOS 菜单栏语音工具</b><br>
-  即时输入 · 文件转写 · 完全离线 · 隐私至上
+  即时输入 · 文件转写 · 断网能用 · 声音不上传
 </p>
 
 <p align="center">
@@ -19,7 +19,7 @@
 <p align="center">
   <img src="https://img.shields.io/badge/platform-macOS%2013.0%2B-green" alt="macOS 13.0+">
   <img src="https://img.shields.io/badge/license-MIT-blue" alt="MIT License">
-  <img src="https://img.shields.io/badge/offline-100%25-brightgreen" alt="100% Offline">
+  <img src="https://img.shields.io/badge/recognition-on--device-brightgreen" alt="On-device recognition">
   <img src="https://img.shields.io/badge/price-free-orange" alt="Free">
 </p>
 
@@ -41,18 +41,17 @@ VowKy 有两个使用场景：
 
 采访录音、会议记录、播客、教程视频，一拖即转。支持中文、日语、英语自动识别，长文件自动分块。
 
-**所有处理在你的 Mac 上完成，不经过任何服务器。**
+**语音识别在你的 Mac 上完成，录音不经过任何服务器。**
 
 ## 功能特性
 
-- **完全离线** — 基于 [Sherpa-ONNX](https://github.com/k2-fsa/sherpa-onnx) 本地模型，断网也能用，飞行模式也能用
-- **隐私至上** — 零网络请求，零数据上传，你的声音不离开这台电脑
+- **断网能用** — 基于 [Sherpa-ONNX](https://github.com/k2-fsa/sherpa-onnx) 本地模型，断网也能用，飞行模式也能用
+- **声音不上传** — 你的声音不离开这台电脑。会联网的只有检查更新、转写网页链接这类事，匿名使用统计默认关闭，每一样都写在[隐私政策](https://vowky.com/privacy.html)里
 - **三语识别** — 中文、日语、英语自动检测，无需手动切换语言
 - **全局输入** — 通过 CGEvent 键盘模拟直接输入文字，不占用剪贴板
 - **即时响应** — 本地推理，毫秒级延迟，自动补全标点符号
 - **文件转写** — 拖入音频 / 视频文件，离线转写，长文件自动分块
 - **Markdown 输出** — 转写结果保存为 `.md` 文件，带 YAML frontmatter（原文件名、时长、模型、时间戳）
-- **AI 后处理（可选）** — 转写完成后调用本机已有的 `Codex CLI` 或 `Claude Code CLI` 生成标题、摘要、分段，不需要单独申请 API Key
 - **极简设计** — 菜单栏常驻，不占 Dock，自定义快捷键，Escape 随时取消
 - **历史记录** — SQLite 存储所有识别结果，随时回顾
 - **自动更新** — 内置 [Sparkle](https://sparkle-project.org/) 自动更新
@@ -68,7 +67,6 @@ VowKy 有两个使用场景：
 | 全局快捷键 | CGEvent Tap |
 | 数据存储 | SQLite3 C API |
 | 转写输出 | Markdown + YAML frontmatter |
-| AI 后处理 | Codex CLI / Claude Code CLI（本机调用） |
 | 自动更新 | Sparkle 2 |
 | UI | SwiftUI MenuBarExtra |
 | 构建工具 | XcodeGen |

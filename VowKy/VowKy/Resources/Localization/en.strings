@@ -58,6 +58,9 @@
 "settings.update.checkButton" = "Check";
 "settings.general.onboardingLabel" = "Onboarding guide";
 "settings.general.onboardingButton" = "Reopen";
+"settings.general.usageStats" = "Send anonymous usage statistics";
+"settings.general.usageStatsHint" = "Sent: which features you use, how often, durations and character counts, your VowKy and macOS versions, and a random ID. Never sent: what you say, your recordings, file names or links.";
+"settings.general.privacyPolicy" = "Privacy policy";
 
 /* ===== Settings: Language ===== */
 "settings.section.language" = "Language";

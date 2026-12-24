@@ -195,6 +195,7 @@ struct SettingsView: View {
     @State private var isHoldMode = HotkeyConfig.current.isHoldMode
     @StateObject private var hotkeyRecorder = HotkeyRecorder()
     @State private var autoCopyToClipboard = UserDefaults.standard.bool(forKey: "autoCopyToClipboard")
+    @State private var usageStatsEnabled = AnalyticsService.isEnabled()
     @State private var urlCookieSource: String = UserDefaults.standard.string(forKey: FileTranscriptionViewModel.cookieSourceDefaultsKey) ?? "none"
     @State private var urlSubtitlePriority: String = UserDefaults.standard.string(forKey: FileTranscriptionViewModel.subtitlePriorityDefaultsKey) ?? "all"
     @State private var speechSpeedMode: SpeechSpeedMode = SpeechEngineConfigStore.loadSpeedMode()
@@ -391,6 +392,17 @@ struct SettingsView: View {
                     .controlSize(.small)
                     .disabled(appState == nil)
                 }
+                Toggle(loc.string("settings.general.usageStats"), isOn: $usageStatsEnabled)
+                    .onChange(of: usageStatsEnabled) { newValue in
+                        AnalyticsService.setEnabled(newValue)
+                    }
+                Text(loc.string("settings.general.usageStatsHint"))
+                    .font(.caption)
+                    .foregroundColor(.secondary)
+                    .fixedSize(horizontal: false, vertical: true)
+                Link(loc.string("settings.general.privacyPolicy"),
+                     destination: URL(string: "https://vowky.com/privacy.html")!)
+                    .font(.caption)
             }
 
             // URL 下载（链接转文字的 Cookie 来源）
