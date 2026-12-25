@@ -100,6 +100,9 @@ final class AppState: ObservableObject {
         self.analyzerDictationRecognizerProvider = analyzerDictationRecognizerProvider ?? { nil }
         // 同上 DI 红线：默认惰性恒 nil；生产端显式注入 liveAnalyzerAutoDictationProvider()。
         self.analyzerAutoDictationProvider = analyzerAutoDictationProvider ?? { nil }
+        hotkeyConfigObserver = NotificationCenter.default.publisher(for: HotkeyConfig.didChangeNotification)
+            .receive(on: DispatchQueue.main)
+            .sink { [weak self] _ in self?.objectWillChange.send() }
     }
 
     /// 生产用 auto 模式听写上下文（lazy sticky）——快速模式下的唯一听写极速入口
@@ -460,6 +463,9 @@ final class AppState: ObservableObject {
         hotkeyMgr.shouldInterceptCancel = { [weak self] in
             self?.state == .recording
         }
+        hotkeyMgr.onFirstKeyEvent = { [weak self] in
+            DispatchQueue.main.async { self?.objectWillChange.send() }
+        }
         let started = hotkeyMgr.start()
         self.hotkeyManager = hotkeyMgr
 
@@ -475,7 +481,10 @@ final class AppState: ObservableObject {
     // MARK: - Permission Polling
 
     /// 监听是在「只给了部分 App」时建的：建得成，但收不到按键。等授权给全了要重建一次。
-    private var hotkeyAwaitsFullAccess = false
+    private var hotkeyAwaitsFullAccess = false {
+        didSet { if hotkeyAwaitsFullAccess != oldValue { objectWillChange.send() } }
+    }
+    private var hotkeyConfigObserver: AnyCancellable?
     /// 菜单里该不该提醒去授权。真收到过按键就不提醒，免得新查法对老授权报错了，把好好的用户吓一跳。
     var hotkeyNeedsAccess: Bool {
         guard let hotkeyManager else { return false }
@@ -516,6 +525,7 @@ final class AppState: ObservableObject {
         // 权限已授予，重试启动快捷键
         let started = hotkeyMgr.start()
         hotkeyAwaitsFullAccess = started && isLimited
+        objectWillChange.send()   // 菜单头一行从「需要授权」换成「就绪」
         if started && !isLimited {
             stopPermissionPolling()
             print("[VowKy][AppState] Permission granted, hotkey now active!")

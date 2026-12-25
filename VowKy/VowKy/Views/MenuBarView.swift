@@ -196,7 +196,7 @@ struct MenuBarView: View {
         case .loading:
             return .orange
         case .idle:
-            if let hm = appState.hotkeyManager, !hm.isRunning {
+            if appState.hotkeyNeedsAccess {
                 return .orange
             }
             return .green

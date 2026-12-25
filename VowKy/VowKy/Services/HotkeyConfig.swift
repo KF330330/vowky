@@ -30,6 +30,9 @@ struct HotkeyConfig {
     private static let isModifierOnlyKey = "hotkey_isModifierOnly"
     private static let isHoldModeKey = "hotkey_isHoldMode"
 
+    /// 快捷键改了。菜单里写着快捷键，要跟着重画。
+    static let didChangeNotification = Notification.Name("VowKyHotkeyConfigDidChange")
+
     // MARK: - Read / Write
 
     /// `current` 的缓存：全局 event tap 对系统内每一次按键都会读配置，
@@ -101,6 +104,7 @@ struct HotkeyConfig {
         defaults.set(isModifierOnly, forKey: Self.isModifierOnlyKey)
         defaults.set(isHoldMode, forKey: Self.isHoldModeKey)
         Self.invalidateCache()  // 让 event tap 下一次按键即读到新配置
+        NotificationCenter.default.post(name: Self.didChangeNotification, object: nil)
     }
 
     // MARK: - Display Name

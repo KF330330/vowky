@@ -1,3 +1,4 @@
+import Combine
 import XCTest
 @testable import VowKy
 
@@ -541,5 +542,30 @@ final class AppStateTests: XCTestCase {
         XCTAssertFalse(appState.isShowingOutputFailure)
         appState.errorMessage = L("appState.error.noVoice")
         XCTAssertFalse(appState.isShowingOutputFailure)
+    }
+
+    // MARK: - 菜单头一行跟着快捷键走
+
+    func testHotkeyConfigChange_redrawsMenu() async throws {
+        let original = HotkeyConfig.current
+        defer { original.save() }   // 单测里存的是临时偏好
+        let redrawn = expectation(description: "菜单重画")
+        redrawn.assertForOverFulfill = false
+        let watch = appState.objectWillChange.sink { redrawn.fulfill() }
+        HotkeyConfig(keyCode: 80, needsOption: true, needsCommand: false, needsControl: true, needsShift: false,
+                     isModifierOnly: false, isHoldMode: false).save()
+        await fulfillment(of: [redrawn], timeout: 3)
+        watch.cancel()
+    }
+
+    func testFirstKeyEvent_isReportedOnce() {
+        let manager = HotkeyManager()
+        var reports = 0
+        manager.onFirstKeyEvent = { reports += 1 }
+        XCTAssertFalse(manager.hasSeenKeyEvent)
+        manager.noteKeyEvent()
+        manager.noteKeyEvent()
+        XCTAssertTrue(manager.hasSeenKeyEvent)
+        XCTAssertEqual(reports, 1)
     }
 }

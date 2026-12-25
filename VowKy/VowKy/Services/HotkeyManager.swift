@@ -91,7 +91,14 @@ final class HotkeyManager {
 
     var isRunning: Bool { eventTapPort != nil }
     /// 这个监听真收到过按键没有。只给了部分 App 的授权时，监听建得成却一直收不到。
-    fileprivate(set) var hasSeenKeyEvent = false
+    private(set) var hasSeenKeyEvent = false
+    var onFirstKeyEvent: (() -> Void)?
+
+    func noteKeyEvent() {
+        guard !hasSeenKeyEvent else { return }
+        hasSeenKeyEvent = true
+        onFirstKeyEvent?()
+    }
 
     /// Start listening for the global hotkey.
     /// Returns true if tap was created successfully.
@@ -211,7 +218,7 @@ private func hotkeyTapCallback(
 
     let config = HotkeyConfig.current
     let manager = Unmanaged<HotkeyManager>.fromOpaque(context.manager).takeUnretainedValue()
-    manager.hasSeenKeyEvent = true
+    manager.noteKeyEvent()
 
     if config.isModifierOnly {
         // ===== 单修饰键模式（短按触发） =====
