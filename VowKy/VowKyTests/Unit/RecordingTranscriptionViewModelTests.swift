@@ -984,6 +984,64 @@ final class RecordingTranscriptionViewModelTests: XCTestCase {
         try await waitUntil("recording transcription completes") { viewModel.state == .completed }
     }
 
+    /// 只录麦克风、录到一半拔掉设备：一个样本都不来，各路自己的检测都没得数，也要亮提醒；声音回来就撤。
+    func testNoSamplesWhileRecording_warns_andClears() async throws {
+        mockRecorder.samplesToEmitOnStart = [[0.1, 0.2]]
+        let viewModel = makeViewModel()
+        viewModel.noSamplesLimit = 0.4
+        viewModel.start()
+        try await waitUntil("recording starts") { viewModel.state == .recording }
+        XCTAssertNil(viewModel.micZeroWarning)
+        try await waitUntil("warning appears", timeout: 5) { viewModel.micZeroWarning != nil }
+        XCTAssertFalse(viewModel.systemAudioSilenceWarning)
+
+        mockRecorder.onSamplesCaptured?([0.1])
+        try await waitUntil("warning clears", timeout: 5) { viewModel.micZeroWarning == nil }
+        viewModel.cancel()
+    }
+
+    /// 全零检测先亮的提醒由它自己撤：样本又来了不等于有声音，这里不能替它撤掉。
+    func testNoSamples_doesNotTakeOverExistingWarning() async throws {
+        let viewModel = makeViewModel()
+        viewModel.noSamplesLimit = 0.4
+        viewModel.start()
+        try await waitUntil("recording starts") { viewModel.state == .recording }
+        mockRecorder.onMicDigitalZeroChange?(.detected(neverHadSignal: false))
+        try await waitUntil("detector warns") { viewModel.micZeroWarning != nil }
+        try await Task.sleep(nanoseconds: 800_000_000)
+        mockRecorder.onSamplesCaptured?([0, 0])
+        try await Task.sleep(nanoseconds: 200_000_000)
+        XCTAssertNotNil(viewModel.micZeroWarning)
+        viewModel.cancel()
+    }
+
+    func testNoSamples_systemOnly_warnsAboutSystemAudio() async throws {
+        let systemRecorder = MockAudioRecorder()
+        let viewModel = makeViewModel(recorderFactory: { _ in systemRecorder })
+        viewModel.noSamplesLimit = 0.4
+        viewModel.setAudioSource(.system, persist: false)
+        viewModel.start()
+        try await waitUntil("recording starts") { viewModel.state == .recording }
+        try await waitUntil("warning appears", timeout: 5) { viewModel.systemAudioSilenceWarning }
+        XCTAssertNil(viewModel.micZeroWarning)
+        viewModel.cancel()
+    }
+
+    /// 暂停时本来就没有样本，不算断；继续以后重新数。
+    func testNoSamples_whilePaused_isNotReported() async throws {
+        let viewModel = makeViewModel()
+        viewModel.noSamplesLimit = 0.6
+        viewModel.start()
+        try await waitUntil("recording starts") { viewModel.state == .recording }
+        viewModel.pause()
+        try await Task.sleep(nanoseconds: 1_000_000_000)
+        XCTAssertNil(viewModel.micZeroWarning)
+        viewModel.resume()
+        XCTAssertNil(viewModel.micZeroWarning)
+        try await waitUntil("counts again after resume", timeout: 5) { viewModel.micZeroWarning != nil }
+        viewModel.cancel()
+    }
+
     func testLateSilenceReportAfterStopIsIgnored() async throws {
         // 回调要跨队列 hop 回主线程，可能在 stop() 清零之后才落地；
         // 若不挡住，黄条会被重新点亮且再没有样本能让它消退（下一场麦克风模式整场误报）。

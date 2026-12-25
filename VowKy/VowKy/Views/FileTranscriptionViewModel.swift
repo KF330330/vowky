@@ -621,7 +621,7 @@ final class FileTranscriptionViewModel: ObservableObject {
                                 try text.write(to: mdURL, atomically: true, encoding: .utf8)
                                 updateJob(id: jobID) { $0.markdownURL = mdURL }
                             } catch {
-                                print("[VowKy][FileTranscription] 字幕落盘失败: \(error.localizedDescription)")
+                                print("[VowKy][FileTranscription] 字幕落盘失败: \(error.logCode)")
                             }
                             metadataRecorder?(text, Self.makeFileMetadata(title: displayTitle, markdownURL: mdURL))
                             cleanupWorkDir(for: jobID)
@@ -715,7 +715,7 @@ final class FileTranscriptionViewModel: ObservableObject {
                         try finalText.write(to: mdURL, atomically: true, encoding: .utf8)
                         updateJob(id: jobID) { $0.markdownURL = mdURL }
                     } catch {
-                        print("[VowKy][FileTranscription] 自动落盘失败: \(error.localizedDescription)")
+                        print("[VowKy][FileTranscription] 自动落盘失败: \(error.logCode)")
                     }
                     let fileTitle = jobs.first(where: { $0.id == jobID })?.fileName ?? mdURL.deletingPathExtension().lastPathComponent
                     metadataRecorder?(finalText, Self.makeFileMetadata(title: fileTitle, markdownURL: mdURL))

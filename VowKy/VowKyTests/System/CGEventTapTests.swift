@@ -38,31 +38,35 @@ final class CGEventTapTests: XCTestCase {
         manager.stop()
     }
 
-    // MARK: - #52: Option+Space 事件被拦截
+    // MARK: - #52: 设好的快捷键被拦截
 
-    func test52_optionSpaceIntercepted() throws {
-        try UnattendedRun.skip("要辅助功能授权，还会向系统发一次真的 Option+Space")
+    /// 自己设一个没人用的组合键（⌃⌥F19）再按：原来按的是 Option+Space，默认快捷键早已改成 ⌘\，对不上就漏给别的软件；
+    /// 没拿到授权时又直接返回算过，一直没人发现。
+    func test52_configuredHotkeyIntercepted() throws {
+        try UnattendedRun.skip("要辅助功能授权，还会向系统发一次真的按键")
+        let original = HotkeyConfig.current
+        defer { original.save() }   // 单测里存的是临时偏好
+        HotkeyConfig(keyCode: 80, needsOption: true, needsCommand: false, needsControl: true, needsShift: false,
+                     isModifierOnly: false, isHoldMode: false).save()
+
         let manager = HotkeyManager()
-        let started = manager.start()
-        guard started else {
-            XCTSkip("Accessibility permission not granted")
-            return
-        }
+        guard manager.start() else { throw XCTSkip("Accessibility permission not granted") }
+        defer { manager.stop() }
 
         let expectation = XCTestExpectation(description: "Hotkey callback fired")
         manager.onHotkeyPressed = {
             expectation.fulfill()
         }
 
-        // Post Option+Space keyDown via CGEvent
+        // 按下和松开都发：只按不松，系统会一直当这个键按着
         let source = CGEventSource(stateID: .hidSystemState)
-        let keyDown = CGEvent(keyboardEventSource: source, virtualKey: 49, keyDown: true) // Space = 49
-        keyDown?.flags = .maskAlternate // Option key
-        keyDown?.post(tap: .cghidEventTap)
+        for isDown in [true, false] {
+            let event = CGEvent(keyboardEventSource: source, virtualKey: 80, keyDown: isDown) // F19 = 80
+            event?.flags = [.maskAlternate, .maskControl]
+            event?.post(tap: .cghidEventTap)
+        }
 
         wait(for: [expectation], timeout: 2.0)
-
-        manager.stop()
     }
 
     // MARK: - #53: tapDisabledByTimeout 自动恢复

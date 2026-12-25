@@ -215,7 +215,7 @@ struct RecordingImageAssetStore {
         do {
             try fileManager.createDirectory(at: directory, withIntermediateDirectories: true)
         } catch {
-            NSLog("[VowKy][RecordingImages] 创建图片目录失败: \(error.localizedDescription)")
+            NSLog("[VowKy][RecordingImages] 创建图片目录失败: \(error.logCode)")
             return ([], urls.count)
         }
 
@@ -237,7 +237,7 @@ struct RecordingImageAssetStore {
                 ))
                 sequence += 1
             } catch {
-                NSLog("[VowKy][RecordingImages] 图片复制失败，已跳过: \(error.localizedDescription)")
+                NSLog("[VowKy][RecordingImages] 图片复制失败，已跳过: \(error.logCode)")
                 failedCount += 1
             }
         }

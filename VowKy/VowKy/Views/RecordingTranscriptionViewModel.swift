@@ -224,6 +224,12 @@ final class RecordingTranscriptionViewModel: ObservableObject {
     private var accumulatedRecordingSeconds: TimeInterval = 0
     /// 当前录音段起点；暂停期间为 nil
     private var currentSegmentStartedAt: Date?
+
+    /// 正在录却一个样本都收不到，多久亮提醒。各路自己的检测要么靠样本来数（断了就没得数），要么靠另一路还在来；
+    /// 只录麦克风时拔掉设备、两路一起断，都没人报，后面的话会静悄悄录不到。这里按时间数，不管断的是哪一路。
+    var noSamplesLimit: TimeInterval = 10
+    private var lastSamplesAt = ProcessInfo.processInfo.systemUptime   // 不算睡眠的时间
+    private var isReportingNoSamples = false
     /// 恢复录音时注入的接缝静音（0.4s @16kHz）：让最终段低能量边界搜索与
     /// 停顿切句在暂停接缝自然断句，避免暂停前后两个词被拼成一个
     private static let resumeSilenceSamples = [Float](repeating: 0, count: 6_400)
@@ -915,7 +921,7 @@ final class RecordingTranscriptionViewModel: ObservableObject {
                         to: bilingualURL
                     )
                 } catch {
-                    NSLog("[VowKy][Translation] 双语文件写入失败: \(error.localizedDescription)")
+                    NSLog("[VowKy][Translation] 双语文件写入失败: \(error.logCode)")
                 }
             }
     }
@@ -1272,7 +1278,7 @@ final class RecordingTranscriptionViewModel: ObservableObject {
         do {
             try outputStore.writeTranscript(markdown, to: SubtitleDisplayRecorder.outputURL(for: textURL))
         } catch {
-            NSLog("[VowKy][SubtitleLog] 字幕实录写入失败: \(error.localizedDescription)")
+            NSLog("[VowKy][SubtitleLog] 字幕实录写入失败: \(error.logCode)")
         }
     }
 
@@ -1319,6 +1325,7 @@ final class RecordingTranscriptionViewModel: ObservableObject {
                 let waveformBands = Self.displayWaveformBands(from: samples)
                 Task { @MainActor in
                     guard let self else { return }
+                    self.noteSamplesArrived()
                     // 波形重绘节流到 ~12fps：识别流不受影响（yield 在上面无条件执行）
                     let now = Date().timeIntervalSinceReferenceDate
                     guard now - self.lastWaveformUpdateAt >= 0.08 else { return }
@@ -1423,7 +1430,7 @@ final class RecordingTranscriptionViewModel: ObservableObject {
         do {
             return try outputStore.renameOutput(prepared, toBaseName: desired)
         } catch {
-            NSLog("[VowKy][Recording] 文件改名失败，沿用默认名: \(error.localizedDescription)")
+            NSLog("[VowKy][Recording] 文件改名失败，沿用默认名: \(error.logCode)")
             fileNameNote = L("recording.note.renameFailed")
             return prepared
         }
@@ -1628,7 +1635,7 @@ final class RecordingTranscriptionViewModel: ObservableObject {
         do {
             try store.writeTranscript(rewritten, to: textURL)
         } catch {
-            NSLog("[VowKy][RecordingImages] 内嵌改写失败，保留相对链接版: \(error.localizedDescription)")
+            NSLog("[VowKy][RecordingImages] 内嵌改写失败，保留相对链接版: \(error.logCode)")
             return false
         }
         return true
@@ -1713,13 +1720,38 @@ final class RecordingTranscriptionViewModel: ObservableObject {
         activeOperationID == operationID
     }
 
+    private func noteSamplesArrived() {
+        lastSamplesAt = ProcessInfo.processInfo.systemUptime
+        guard isReportingNoSamples else { return }
+        isReportingNoSamples = false
+        if activeAudioSource == .system { systemAudioSilenceWarning = false } else { micZeroWarning = nil }
+    }
+
+    private func checkSamplesStillArriving() {
+        // 已经有提醒亮着就不插手：撤不撤由亮它的那一处定
+        let alreadyWarned = activeAudioSource == .system ? systemAudioSilenceWarning : micZeroWarning != nil
+        guard state == .recording, !isReportingNoSamples, !alreadyWarned,
+              ProcessInfo.processInfo.systemUptime - lastSamplesAt >= noSamplesLimit else { return }
+        isReportingNoSamples = true
+        CrashLogger.log("[Recording] no samples for \(Int(noSamplesLimit))s, source=\(activeAudioSource)")
+        if activeAudioSource == .system {
+            systemAudioSilenceWarning = true
+        } else {
+            selfHealNote = nil
+            micZeroWarning = appState.isAudioSelfHealAvailable ? .repairable : .manualRestart
+        }
+    }
+
     private func startTimer() {
         stopTimer()
+        lastSamplesAt = ProcessInfo.processInfo.systemUptime
+        isReportingNoSamples = false
         timer = Timer.scheduledTimer(withTimeInterval: 0.1, repeats: true) { [weak self] _ in
             Task { @MainActor in
                 guard let self else { return }
                 self.elapsedSeconds = self.effectiveRecordingSeconds
                 self.audioLevel = self.audioRecorder.audioLevel
+                self.checkSamplesStillArriving()
             }
         }
     }

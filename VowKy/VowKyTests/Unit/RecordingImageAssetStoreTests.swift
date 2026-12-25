@@ -6,6 +6,16 @@ import XCTest
 
 /// 录音插图资产目录：复制命名、失败跳过、移除清理、目录派生。
 final class RecordingImageAssetStoreTests: XCTestCase {
+    /// 图片复制失败要写日志，但系统的报错文案里带着用户的文件名：日志只记错误域和错误码。
+    func testLogCode_hasNoFileName() {
+        let missing = FileManager.default.temporaryDirectory.appendingPathComponent("某某合同-\(UUID().uuidString).png")
+        XCTAssertThrowsError(try FileManager.default.copyItem(at: missing, to: missing.appendingPathExtension("copy"))) { error in
+            XCTAssertTrue(error.localizedDescription.contains("某某合同"), "前提：系统文案确实带文件名")
+            XCTAssertFalse(error.logCode.contains("某某合同"))
+            XCTAssertTrue(error.logCode.contains(NSCocoaErrorDomain))
+        }
+    }
+
     private var rootDir: URL!
     private var sourceDir: URL!
     private var assetsDir: URL!

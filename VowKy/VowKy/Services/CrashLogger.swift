@@ -60,3 +60,11 @@ enum CrashLogger {
         try? kept.write(to: url)
     }
 }
+
+extension Error {
+    /// 写日志用：只有错误域和错误码。系统的文件错误文案（localizedDescription）里带着用户的文件名，不能进日志。
+    var logCode: String {
+        let error = self as NSError
+        return "\(error.domain) \(error.code)"
+    }
+}
