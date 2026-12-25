@@ -37,6 +37,22 @@ final class LiveTranscriptTextViewTests: XCTestCase {
         XCTAssertTrue(LiveTranscriptTextView.isAtTail(view), "翻回底部又接着跟")
     }
 
+    /// 插了图、亮了黄条，正文框会变矮：原来贴着底的接着跟；用户正往上翻着看的不动他。
+    func testBoxGetsShorter_keepsFollowing() {
+        let view = makeView()
+        LiveTranscriptTextView.update(view, text: lines(60), followsTail: true)
+        view.setFrameSize(NSSize(width: 400, height: 48))
+        view.layoutSubtreeIfNeeded()
+        XCTAssertTrue(LiveTranscriptTextView.isAtTail(view))
+        LiveTranscriptTextView.update(view, text: lines(80), followsTail: true)
+        XCTAssertTrue(LiveTranscriptTextView.isAtTail(view), "变矮以后还要接着跟")
+
+        view.contentView.scroll(to: NSPoint(x: 0, y: 100))
+        view.setFrameSize(NSSize(width: 400, height: 120))
+        view.layoutSubtreeIfNeeded()
+        XCTAssertEqual(offset(view), 100, accuracy: 1)
+    }
+
     func testNotFollowing_whenNotRecording() {
         let view = makeView()
         LiveTranscriptTextView.update(view, text: lines(60), followsTail: false)

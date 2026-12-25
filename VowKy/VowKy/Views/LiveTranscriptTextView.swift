@@ -35,6 +35,7 @@ struct LiveTranscriptTextView: NSViewRepresentable {
         textView.isEditable = false
         textView.isSelectable = true
         textView.isRichText = false
+        textView.usesFindBar = true
         textView.drawsBackground = false
         textView.textContainerInset = NSSize(width: 8, height: 8)
         textView.isVerticallyResizable = true
@@ -44,7 +45,7 @@ struct LiveTranscriptTextView: NSViewRepresentable {
         textView.maxSize = NSSize(width: CGFloat.greatestFiniteMagnitude, height: .greatestFiniteMagnitude)
         textView.textContainer?.widthTracksTextView = true
 
-        let scrollView = NSScrollView()
+        let scrollView = TailKeepingScrollView()
         scrollView.drawsBackground = false
         scrollView.borderType = .noBorder
         scrollView.hasVerticalScroller = true
@@ -72,7 +73,7 @@ struct LiveTranscriptTextView: NSViewRepresentable {
         return document.frame.height - scrollView.contentView.bounds.maxY <= tailTolerance
     }
 
-    private static func scrollToTail(_ scrollView: NSScrollView) {
+    fileprivate static func scrollToTail(_ scrollView: NSScrollView) {
         guard let textView = scrollView.documentView as? NSTextView, let container = textView.textContainer else { return }
         textView.layoutManager?.ensureLayout(for: container)
         let y = max(0, textView.frame.height - scrollView.contentView.bounds.height)
@@ -91,6 +92,15 @@ struct LiveTranscriptTextView: NSViewRepresentable {
             n = min(n, s.rangeOfComposedCharacterSequence(at: n).location)
         }
         return n
+    }
+
+    /// 框变矮（插了图、亮了黄条、窗口拉小）时，原来贴着底的接着贴底；不然会当成用户自己往上翻了，从此不再跟。
+    private final class TailKeepingScrollView: NSScrollView {
+        override func setFrameSize(_ newSize: NSSize) {
+            let wasAtTail = LiveTranscriptTextView.isAtTail(self)
+            super.setFrameSize(newSize)
+            if wasAtTail { LiveTranscriptTextView.scrollToTail(self) }
+        }
     }
 
     /// 不登记任何拖放类型的文本框。

@@ -192,7 +192,9 @@ final class AppState: ObservableObject {
     /// 合成语音量过，整段给比切开给少写一到两成（2026-12-26）。所以长话在安静处切成 30 秒以内的几段；30 秒以内和原来一样。
     private func senseVoiceRecognizeInChunks(samples: [Float]) async -> String? {
         guard samples.count > 30 * 16_000 else { return await senseVoiceRecognizeWithRetry(samples: samples) }
-        var chunks = FileTranscriptionService.makeChunks(samples: samples, sampleRate: 16_000, targetDuration: 27).map(\.samples)
+        var chunks = FileTranscriptionService.makeChunks(
+            samples: samples, sampleRate: 16_000, targetDuration: 27, lowEnergyThreshold: .infinity   // 环境吵也别从字中间切开
+        ).map(\.samples)
         // 最后剩下不到半秒的并进前一块（加起来仍不到 30 秒）：太短的声音单独给它，会凭空写字
         if chunks.count > 1, let tail = chunks.last, tail.count < 8_000 {
             chunks.removeLast()

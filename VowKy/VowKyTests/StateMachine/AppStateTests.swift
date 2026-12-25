@@ -88,6 +88,19 @@ final class AppStateTests: XCTestCase {
         XCTAssertEqual(mockRecognizer.receivedSamples.map(\.count), [27 * 16_000, 27 * 16_000 + 4_800])
     }
 
+    /// 环境一直有声音、没有真正安静的地方：也要切在 25～29 秒里最安静的那处，别硬切在第 27 秒的字中间。
+    func testLongDictation_noisyRoom_cutsAtQuietestSpot() async throws {
+        var samples = [Float](repeating: 0.1, count: 40 * 16_000)
+        for i in (26 * 16_000)..<(26 * 16_000 + 4_800) { samples[i] = 0.02 }
+        mockRecorder.samplesResult = samples
+        appState.handleHotkeyToggle()
+        appState.handleHotkeyToggle()
+        try await waitForIdle()
+        let first = try XCTUnwrap(mockRecognizer.receivedSamples.first?.count)
+        XCTAssertEqual(Double(first) / 16_000, 26, accuracy: 0.4)
+        XCTAssertEqual(mockRecognizer.receivedSamples.flatMap { $0 }, samples)
+    }
+
     func testThirtySecondDictation_isNotSplit() async throws {
         mockRecorder.samplesResult = Array(repeating: 0.1, count: 30 * 16_000)
         appState.handleHotkeyToggle()

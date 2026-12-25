@@ -54,8 +54,12 @@ final class RecordingTranscriptionWindowController {
         let window = NSWindow(contentViewController: hostingController)
         window.title = L("window.recording.title")
         window.styleMask = [.titled, .closable, .resizable, .miniaturizable]
-        window.setContentSize(RecordingTranscriptionView.defaultContentSize)
-        window.contentMinSize = RecordingTranscriptionView.minContentSize
+        // 屏幕调成「更大文字」的小笔记本放不下最小高度：按屏幕收，别让底下那排按钮跑到屏幕外
+        let titleBar = window.frame.height - window.contentLayoutRect.height
+        let available = (window.screen ?? NSScreen.main).map { $0.visibleFrame.height - titleBar } ?? .greatestFiniteMagnitude
+        let size = RecordingTranscriptionView.contentSizes(availableHeight: available)
+        window.setContentSize(size.initial)
+        window.contentMinSize = size.min
         window.backgroundColor = NSColor(
             red: 247.0 / 255.0,
             green: 250.0 / 255.0,
@@ -130,6 +134,11 @@ struct RecordingTranscriptionView: View {
     /// 「取消、暂停、完成」那一排。往窗口里加东西先看 RecordingWindowScreenshotTests。
     static let defaultContentSize = NSSize(width: 680, height: 640)
     static let minContentSize = NSSize(width: 540, height: 600)
+
+    static func contentSizes(availableHeight: CGFloat) -> (initial: NSSize, min: NSSize) {
+        (NSSize(width: defaultContentSize.width, height: min(defaultContentSize.height, availableHeight)),
+         NSSize(width: minContentSize.width, height: min(minContentSize.height, availableHeight)))
+    }
 
     @EnvironmentObject private var loc: LocalizationManager
     @ObservedObject var viewModel: RecordingTranscriptionViewModel

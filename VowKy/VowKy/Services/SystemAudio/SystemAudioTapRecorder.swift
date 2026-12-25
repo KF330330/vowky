@@ -68,8 +68,34 @@ final class SystemAudioTapRecorder: AudioRecorderProtocol, SystemAudioSilenceRep
     private var tapID = SystemAudioTapRecorder.unknownObject
     private var aggregateID = SystemAudioTapRecorder.unknownObject
     private var ioProcID: AudioDeviceIOProcID?
-    /// 采样率变化的监听,停止时要拿同一个闭包去撤。
-    private var rateListener: AudioObjectPropertyListenerBlock?
+    /// 采样率变化的监听。用函数指针那组接口,不用闭包那组:Swift 每次把闭包传过去都另包一层,撤的时候对不上,等于没撤。
+    private var rateWatch: RateWatch?
+
+    private final class RateWatch {
+        private let tap: AudioObjectID
+        private let queue: DispatchQueue
+        private let resampling: Resampling
+
+        init(tap: AudioObjectID, queue: DispatchQueue, resampling: Resampling) {
+            self.tap = tap
+            self.queue = queue
+            self.resampling = resampling
+        }
+
+        /// 系统在它自己的线程上叫;换重采样器要到 ioQueue 上做,和收声音排在一起。
+        func check() {
+            queue.async { [self] in
+                let (status, format) = SystemAudioTapRecorder.tapStreamFormat(of: tap)
+                guard status == noErr, resampling.switchSource(to: format.mSampleRate) else { return }
+                CrashLogger.log("[SysAudio] source rate changed mid-session → \(format.mSampleRate)")
+            }
+        }
+
+        static let proc: AudioObjectPropertyListenerProc = { _, _, _, client in
+            if let client { Unmanaged<RateWatch>.fromOpaque(client).takeUnretainedValue().check() }
+            return noErr
+        }
+    }
 
     /// 重采样用的一套,只在 ioQueue 上读写。录到一半输出设备可能换采样率(AirPods 一开麦就从 48k 变成通话用的低采样率),
     /// 照开录时的采样率一直算下去,对方的声音会变快变调、和麦克风越错越开。
@@ -269,16 +295,12 @@ final class SystemAudioTapRecorder: AudioRecorderProtocol, SystemAudioSilenceRep
         }
 
         // 8. 采样率变了就换重采样器。先挂监听再核一次,免得启动这一下里变了没人知道。
-        let onRateChange: AudioObjectPropertyListenerBlock = { _, _ in
-            let (status, format) = Self.tapStreamFormat(of: tap)
-            guard status == noErr, resampling.switchSource(to: format.mSampleRate) else { return }
-            CrashLogger.log("[SysAudio] source rate changed mid-session → \(format.mSampleRate)")
-        }
+        let watch = RateWatch(tap: tap, queue: ioQueue, resampling: resampling)
         for (object, var rateAddress) in Self.rateProperties(tap: tap, aggregate: aggregate) {
-            AudioObjectAddPropertyListenerBlock(object, &rateAddress, ioQueue, onRateChange)
+            AudioObjectAddPropertyListener(object, &rateAddress, RateWatch.proc, Unmanaged.passUnretained(watch).toOpaque())
         }
-        ioQueue.async { withUnsafePointer(to: Self.address(kAudioTapPropertyFormat)) { onRateChange(1, $0) } }
-        rateListener = onRateChange
+        watch.check()
+        rateWatch = watch
 
         // 9. 会话状态清零。
         tapID = tap
@@ -332,11 +354,13 @@ final class SystemAudioTapRecorder: AudioRecorderProtocol, SystemAudioSilenceRep
 
     /// 严格逆序销毁,每步失败仅记日志继续;各 ID 判 unknown,可重复调用。
     private func teardown() {
-        if let listener = rateListener {
+        if let watch = rateWatch {
             for (object, var rateAddress) in Self.rateProperties(tap: tapID, aggregate: aggregateID) where object != Self.unknownObject {
-                AudioObjectRemovePropertyListenerBlock(object, &rateAddress, ioQueue, listener)
+                AudioObjectRemovePropertyListener(object, &rateAddress, RateWatch.proc, Unmanaged.passUnretained(watch).toOpaque())
             }
-            rateListener = nil
+            rateWatch = nil
+            // 撤的那一刻系统线程上可能正好在叫它:多留几秒再放
+            DispatchQueue.global(qos: .utility).asyncAfter(deadline: .now() + 5) { withExtendedLifetime(watch) {} }
         }
         if aggregateID != Self.unknownObject, let procID = ioProcID {
             let stopStatus = AudioDeviceStop(aggregateID, procID)

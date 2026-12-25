@@ -90,6 +90,15 @@ final class RecordingWindowScreenshotTests: XCTestCase {
         viewModel.cancel()
     }
 
+    func testSmallScreen_windowStaysOnScreen() {
+        let small = RecordingTranscriptionView.contentSizes(availableHeight: 560)
+        XCTAssertEqual(small.initial.height, 560)
+        XCTAssertEqual(small.min.height, 560)
+        let big = RecordingTranscriptionView.contentSizes(availableHeight: 1_000)
+        XCTAssertEqual(big.initial, RecordingTranscriptionView.defaultContentSize)
+        XCTAssertEqual(big.min, RecordingTranscriptionView.minContentSize)
+    }
+
     /// 内容真正要的高度不能超过窗口最小内容高。英文黄条比中文多折一行（实测多 25），这里按当前语言量，留 30 的余地。
     private func check(_ viewModel: RecordingTranscriptionViewModel, name: String) throws {
         let controller = NSHostingController(rootView: RecordingTranscriptionView(viewModel: viewModel)

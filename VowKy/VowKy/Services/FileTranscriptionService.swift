@@ -480,7 +480,8 @@ final class FileTranscriptionService: FileTranscribing {
         samples: [Float],
         sampleRate: Int,
         targetDuration: TimeInterval = 30,
-        searchWindow: TimeInterval = 2
+        searchWindow: TimeInterval = 2,
+        lowEnergyThreshold: Float = 0.003   // 比这安静才挑那处切，都不够安静就切在 targetDuration；.infinity = 总挑最安静的那处
     ) -> [DecodedAudioChunk] {
         guard !samples.isEmpty, sampleRate > 0 else { return [] }
 
@@ -489,7 +490,6 @@ final class FileTranscriptionService: FileTranscribing {
         let windowSamples = max(1, Int(0.25 * Double(sampleRate)))
         let stepSamples = max(1, Int(0.10 * Double(sampleRate)))
         let minimumChunkSamples = min(samples.count, max(1, Int(5.0 * Double(sampleRate))))
-        let lowEnergyThreshold: Float = 0.003
 
         var chunks: [DecodedAudioChunk] = []
         var start = 0
