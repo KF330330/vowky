@@ -16,12 +16,18 @@ final class CompositeAudioRecorder: AudioRecorderProtocol, SystemAudioSilenceRep
     private var mixer = StreamFIFOMixer(streamCount: 2)
     /// 只在 processingQueue 上访问。系统声音一路本场出现过任一非零样本即置 true,每次 start 重置。
     private var systemHadSignal = false
+    /// 只在 processingQueue 上访问。麦克风还在来、系统声音一路却一个样本都没来,攒了多少个麦克风样本。
+    /// 没声音在放时系统声音一路照样送全零样本(那种由它自己的静音告警管);连样本都不来 = 中途断了(换输出设备、tap 失效)。
+    private var micSamplesSinceSystem = 0
+    private var isReportingSystemStall = false
 
     private var recordedSamples: [Float] = []
     private var _isPaused = false
 
     private static let micStreamIndex = 0
     private static let systemStreamIndex = 1
+    /// 断流多久亮「未检测到系统声音」:10 秒(16k),和系统声音自己的静音告警一致。
+    private static let systemStallSamples = 160_000
 
     var onSamplesCaptured: (([Float]) -> Void)?
     var onSystemAudioSilenceChange: ((Bool) -> Void)?
@@ -65,17 +71,32 @@ final class CompositeAudioRecorder: AudioRecorderProtocol, SystemAudioSilenceRep
         processingQueue.sync {
             mixer = StreamFIFOMixer(streamCount: 2)
             systemHadSignal = false
+            micSamplesSinceSystem = 0
+            isReportingSystemStall = false
         }
 
-        // 脆弱的一路先起(失败时无须回滚麦克风);麦克风失败再把系统声音停掉,错误原样上抛。
-        try systemRecorder.startRecording()
+        // 系统声音先起。起不来(没授权、输出设备不支持、卡住超时)不能连累麦克风:没选过来源的人默认就是混合,
+        // 原来只录麦克风好好的,不该因此一段都录不了。改成只录麦克风,并点亮「未检测到系统声音」。
+        var systemStarted = true
+        do {
+            try systemRecorder.startRecording()
+        } catch {
+            systemStarted = false
+            CrashLogger.log("[Composite] system audio unavailable, recording microphone only: \(error)")
+            processingQueue.sync {
+                mixer = StreamFIFOMixer(streamCount: 1)  // 只剩麦克风一路,不等系统声音对齐
+                isReportingSystemStall = true            // 下面直接亮提醒,10 秒后不用再报一次
+            }
+        }
+        // 麦克风失败就把系统声音停掉,错误原样上抛。
         do {
             try micRecorder.startRecording()
         } catch {
             NSLog("[VowKy][Composite] mic start failed — rolling back system audio: \(error.localizedDescription)")
-            _ = systemRecorder.stopRecording()
+            if systemStarted { _ = systemRecorder.stopRecording() }
             throw error
         }
+        if !systemStarted { onSystemAudioSilenceChange?(true) }
     }
 
     func stopRecording() -> [Float] {
@@ -124,8 +145,27 @@ final class CompositeAudioRecorder: AudioRecorderProtocol, SystemAudioSilenceRep
                samples.contains(where: { $0 != 0 }) {
                 self.systemHadSignal = true
             }
+            self.trackSystemStall(streamIndex: streamIndex, samples: samples)
             self.mixer.push(streamIndex: streamIndex, samples: samples)
             self.emit(self.mixer.drainMixed())
+        }
+    }
+
+    /// 只在 processingQueue 上调用。系统声音一路中途断流时亮提醒,又来了真声音才撤掉(接回来的还是全零,提醒照旧成立)。
+    /// 断流不影响麦克风:混音器等满 2 秒就按静音补齐放行,停止时再清尾,麦克风一个样本都不丢。
+    private func trackSystemStall(streamIndex: Int, samples: [Float]) {
+        guard !samples.isEmpty else { return }
+        if streamIndex == Self.systemStreamIndex {
+            micSamplesSinceSystem = 0
+            guard isReportingSystemStall, samples.contains(where: { $0 != 0 }) else { return }
+            isReportingSystemStall = false
+            onSystemAudioSilenceChange?(false)
+        } else {
+            micSamplesSinceSystem += samples.count
+            guard !isReportingSystemStall, micSamplesSinceSystem >= Self.systemStallSamples else { return }
+            isReportingSystemStall = true
+            CrashLogger.log("[Composite] system audio stream stopped mid-session — microphone keeps recording")
+            onSystemAudioSilenceChange?(true)
         }
     }
 

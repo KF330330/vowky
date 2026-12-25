@@ -1,4 +1,5 @@
 import XCTest
+import AppKit
 import CoreGraphics
 @testable import VowKy
 
@@ -46,6 +47,26 @@ final class PasteKeyEventsTests: XCTestCase {
     func testMakePasteEvents_buildsAllFour() throws {
         let built = try XCTUnwrap(TextOutputService.makePasteEvents(source: CGEventSource(stateID: .hidSystemState)))
         XCTAssertEqual(built.count, 4)
+    }
+
+    /// 四下都带着自己的记号，快捷键监听据此放过（否则听写快捷键设成单独一个 ⌘ 的人，每次粘贴都会误触）。
+    func testEvents_carryOwnTag_userEventsDoNot() throws {
+        XCTAssertTrue(try events().allSatisfy(TextOutputService.isOwnSyntheticEvent))
+        let user = try XCTUnwrap(CGEvent(keyboardEventSource: nil, virtualKey: TextOutputService.commandKeyCode, keyDown: true))
+        XCTAssertFalse(TextOutputService.isOwnSyntheticEvent(user))
+    }
+
+    /// 按键建不出来：一个事件都不发、剪贴板原样不动，并如实返回没粘贴。
+    func testCannotBuildEvents_postsNothing_keepsClipboard_reportsNotPasted() {
+        let pb = NSPasteboard.general
+        pb.clearContents()
+        pb.setString("原来的内容", forType: .string)
+        var posted = 0
+        let service = TextOutputService(poster: { _ in posted += 1 }, pasteEventMaker: { _ in nil })
+
+        XCTAssertFalse(service.insertViaClipboard("听写的字"))
+        XCTAssertEqual(posted, 0)
+        XCTAssertEqual(pb.string(forType: .string), "原来的内容")
     }
 
     /// 按系统记账的方式（每个投到 HID 的事件按自身 flags 同步修饰键状态，12-14 实测）把整组过一遍：

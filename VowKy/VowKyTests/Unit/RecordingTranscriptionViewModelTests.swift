@@ -1248,9 +1248,11 @@ final class RecordingTranscriptionViewModelTests: XCTestCase {
         })
         viewModel.setAudioSource(.microphone, persist: false)
 
+        let preferred = viewModel.audioSource
         viewModel.startAfterSelfHeal(source: .system)
 
-        XCTAssertEqual(viewModel.audioSource, .system)
+        XCTAssertEqual(viewModel.displayedAudioSource, .system, "接着录的这一场用重启前的来源")
+        XCTAssertEqual(viewModel.audioSource, preferred, "下一场回到用户设置的来源")
         XCTAssertEqual(requestedSources, [.system], "按重启前的同一来源开录")
         XCTAssertEqual(viewModel.selfHealNote, L("recording.note.micAutoRepaired"))
         try await waitUntil("recording starts") { viewModel.state == .recording }
@@ -1264,6 +1266,7 @@ final class RecordingTranscriptionViewModelTests: XCTestCase {
         viewModel.cancel()
         viewModel.start()
         XCTAssertNil(viewModel.selfHealNote, "普通 start 不带说明")
+        XCTAssertEqual(requestedSources, [.system, preferred], "下一场按用户设置的来源录")
         viewModel.cancel()
     }
 

@@ -16,6 +16,9 @@ final class AnalyticsService {
     private let transport: Transport
     private let stateQueue = DispatchQueue(label: "com.vowky.analytics.state")
     private var dauDateInFlight: String?
+    /// 开关的写入和「看开关 → 取编号 → 交给发送」互斥：关掉一返回，就不会再有事件发出、也不会再冒出编号
+    /// （有的事件在音频处理队列上报，和主线程上的开关会撞上）。可重入：发送的回调里可能又走回来。
+    private static let switchLock = NSRecursiveLock()
 
     init(defaults: UserDefaults = .standard, transport: Transport? = nil) {
         self.defaults = defaults
@@ -55,6 +58,7 @@ final class AnalyticsService {
 
     /// 关掉时把本机的随机编号一起删掉：以后再打开是一个新编号，和之前发过的对不上。
     static func setEnabled(_ enabled: Bool, _ defaults: UserDefaults = .standard) {
+        switchLock.lock(); defer { switchLock.unlock() }
         defaults.set(enabled, forKey: enabledKey)
         if !enabled { forgetDevice(defaults) }
     }
@@ -81,9 +85,14 @@ final class AnalyticsService {
     // MARK: - Public API
 
     /// Call once at app launch. Only sends on the very first launch.
+    /// 首次启动时开关关着就算过去了：以后再打开也不补发这一条。
     func trackInstall() {
         let key = "analytics_install_sent"
         guard !defaults.bool(forKey: key) else { return }
+        guard Self.isEnabled(defaults) else {
+            defaults.set(true, forKey: key)
+            return
+        }
 
         send(["event": "install"]) { [defaults] success in
             if success {
@@ -137,6 +146,7 @@ final class AnalyticsService {
 
     /// 所有事件唯一的出口。随机编号在这里才补上：开关关着时连编号都不生成。
     private func send(_ body: [String: Any], completion: ((Bool) -> Void)? = nil) {
+        Self.switchLock.lock(); defer { Self.switchLock.unlock() }
         guard Self.isEnabled(defaults) else {
             completion?(false)
             return

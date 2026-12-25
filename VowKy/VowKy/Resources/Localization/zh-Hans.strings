@@ -59,7 +59,7 @@
 "settings.general.onboardingLabel" = "新手引导";
 "settings.general.onboardingButton" = "重新打开";
 "settings.general.usageStats" = "发送匿名使用统计";
-"settings.general.usageStatsHint" = "会发：用了哪些功能、用了几次、时长和字数、VowKy 和 macOS 的版本，以及一个随机编号。不发：你说的话、录音、文件名和链接。";
+"settings.general.usageStatsHint" = "会发：用了哪些功能、用了几次、时长和字数、录音来源这类选项、VowKy 和 macOS 的版本，以及一个随机编号，完整清单见隐私政策。不发：你说的话、录音、文件名和链接。";
 "settings.general.privacyPolicy" = "隐私政策";
 
 /* ===== 设置：语言 ===== */

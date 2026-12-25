@@ -6,9 +6,20 @@ final class TextOutputService {
 
     /// 合成按键真正发出去的那一步。缺省发进系统事件流；单测换成记录器，核粘贴实际发出了哪些事件。
     private let poster: (CGEvent) -> Void
+    /// 粘贴那组按键怎么建。单测换成建不出来的，核「没粘贴就不说粘贴了」。
+    private let pasteEventMaker: (CGEventSource?) -> [CGEvent]?
 
-    init(poster: ((CGEvent) -> Void)? = nil) {
+    init(poster: ((CGEvent) -> Void)? = nil, pasteEventMaker: ((CGEventSource?) -> [CGEvent]?)? = nil) {
         self.poster = poster ?? Self.postToSystem
+        self.pasteEventMaker = pasteEventMaker ?? Self.makePasteEvents
+    }
+
+    /// 自己合成的 ⌘V 上的记号（写在事件的 eventSourceUserData 里，"VowKyV"）。快捷键监听见到它就放过：
+    /// 把听写快捷键设成单独一个 ⌘ 的人，不能每次粘贴都被当成又按了一次快捷键。
+    static let syntheticEventTag: Int64 = 0x566F_774B_7956
+
+    static func isOwnSyntheticEvent(_ event: CGEvent) -> Bool {
+        event.getIntegerValueField(.eventSourceUserData) == syntheticEventTag
     }
 
     /// 出字方式，按前台程序选（见 `strategy(bundleId:isElectron:focus:)`）。
@@ -85,7 +96,8 @@ final class TextOutputService {
             return await insertRemotely(text, hosts: hosts, copyToClipboard: copyToClipboard)
         } else if strategy == .clipboardPaste {
             print("[VowKy][TextOutput] Electron app detected, using clipboard strategy")
-            insertViaClipboard(text, keepInClipboard: copyToClipboard)
+            // 没粘贴成就如实说没打：转来的字，发送端据此把字放进它的剪贴板兜底
+            guard insertViaClipboard(text, keepInClipboard: copyToClipboard) else { return .failed(message: nil) }
         } else {
             let wait = await ModifierReleaseWaiter.wait()
             CrashLogger.log("[TextOutput] modifiers before insert: initial=0x\(String(wait.initialFlags, radix: 16)) final=0x\(String(wait.finalFlags, radix: 16)) waited=\(wait.waitedMs)ms released=\(wait.released)")
@@ -197,6 +209,7 @@ final class TextOutputService {
         func key(_ code: CGKeyCode, down: Bool, flags: CGEventFlags) -> CGEvent? {
             let event = CGEvent(keyboardEventSource: source, virtualKey: code, keyDown: down)
             event?.flags = flags
+            event?.setIntegerValueField(.eventSourceUserData, value: syntheticEventTag)
             return event
         }
         guard let commandDown = key(commandKeyCode, down: true, flags: .maskCommand),
@@ -208,12 +221,13 @@ final class TextOutputService {
 
     /// Insert text via clipboard paste (Cmd+V). Saves and restores original clipboard content.
     /// Used for Electron/Chromium apps where CGEvent Unicode simulation causes duplication.
-    /// 不是 private：单测直接调它、经 `poster` 记下实际发出的事件。
-    func insertViaClipboard(_ text: String, keepInClipboard: Bool = false) {
+    /// 不是 private：单测直接调它、经 `poster` 记下实际发出的事件。返回 false = 什么都没发。
+    @discardableResult
+    func insertViaClipboard(_ text: String, keepInClipboard: Bool = false) -> Bool {
         // 先把 ⌘V 这组事件建好：建不出来就什么都不发、剪贴板也不碰（字在历史记录里）
-        guard let events = Self.makePasteEvents(source: CGEventSource(stateID: .hidSystemState)) else {
+        guard let events = pasteEventMaker(CGEventSource(stateID: .hidSystemState)) else {
             CrashLogger.log("[TextOutput] Electron path: could not create ⌘V events, nothing posted, clipboard untouched")
-            return
+            return false
         }
         let pb = NSPasteboard.general
         let saved = pb.string(forType: .string)
@@ -236,7 +250,7 @@ final class TextOutputService {
         // If keepInClipboard is true, skip restoring — let user paste again elsewhere
         guard !keepInClipboard else {
             CrashLogger.log("[TextOutput] Electron path: keepInClipboard=true, skip restore")
-            return
+            return true
         }
 
         CrashLogger.log("[TextOutput] Electron path: keepInClipboard=false, will restore clipboard in 0.5s")
@@ -255,5 +269,6 @@ final class TextOutputService {
                 CrashLogger.log("[TextOutput] No original clipboard to restore")
             }
         }
+        return true
     }
 }

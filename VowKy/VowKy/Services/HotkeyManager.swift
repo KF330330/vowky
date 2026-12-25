@@ -203,6 +203,9 @@ private func hotkeyTapCallback(
         return Unmanaged.passRetained(event)
     }
 
+    // 自己粘贴出字时合成的 ⌘V 不算用户按键
+    if TextOutputService.isOwnSyntheticEvent(event) { return Unmanaged.passRetained(event) }
+
     let config = HotkeyConfig.current
     let manager = Unmanaged<HotkeyManager>.fromOpaque(context.manager).takeUnretainedValue()
 

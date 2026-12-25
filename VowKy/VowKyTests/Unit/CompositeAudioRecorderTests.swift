@@ -24,13 +24,79 @@ final class CompositeAudioRecorderTests: XCTestCase {
         super.tearDown()
     }
 
-    func test01_start_startsSystemBeforeMic() throws {
-        // 脆弱的一路先起:系统声音失败时麦克风根本没被启动过(无须回滚)
+    func test01_systemStartFailure_recordsMicrophoneOnlyAndWarns() throws {
+        // 没选过来源的人默认就是混合:系统声音起不来,麦克风照样录,界面亮「未检测到系统声音」
         system.shouldThrowOnStart = true
-        XCTAssertThrowsError(try composite.startRecording())
+        mic.samplesToEmitOnStart = [Array(repeating: 0.1, count: 10)]
+        var delivered: [Float] = []
+        var silence: [Bool] = []
+        composite.onSamplesCaptured = { delivered += $0 }
+        composite.onSystemAudioSilenceChange = { silence.append($0) }
+
+        try composite.startRecording()
+        let samples = composite.stopRecording()
+
         XCTAssertEqual(system.startCallCount, 1)
-        XCTAssertEqual(mic.startCallCount, 0)
-        XCTAssertEqual(system.stopCallCount, 0)
+        XCTAssertEqual(mic.startCallCount, 1)
+        XCTAssertEqual(samples, Array(repeating: 0.1, count: 10))
+        XCTAssertEqual(delivered.count, 10, "麦克风的声音要实时送出去,不能等一路根本不来的系统声音")
+        XCTAssertEqual(silence, [true])
+    }
+
+    func test01b_bothFail_throwsMicError() {
+        system.shouldThrowOnStart = true
+        mic.shouldThrowOnStart = true
+        mic.startError = NSError(domain: "Test", code: 7)
+        XCTAssertThrowsError(try composite.startRecording()) { XCTAssertEqual(($0 as NSError).code, 7) }
+        XCTAssertEqual(system.stopCallCount, 0, "没起来的不用停")
+    }
+
+    func test01c_systemBackNextSession_mixesAgain() throws {
+        system.shouldThrowOnStart = true
+        try composite.startRecording()
+        _ = composite.stopRecording()
+
+        system.shouldThrowOnStart = false
+        mic.samplesToEmitOnStart = [Array(repeating: 0.1, count: 4)]
+        system.samplesToEmitOnStart = [Array(repeating: 0.2, count: 4)]
+        try composite.startRecording()
+        let second = composite.stopRecording()
+        XCTAssertEqual(second.count, 4)
+        XCTAssertEqual(second[0], 0.3, accuracy: 1e-6)
+    }
+
+    /// 录到一半系统声音断了(一个样本都不再来):麦克风那份一个样本不少,边录边送出去,10 秒后亮提醒。
+    func test01d_systemStopsMidway_microphoneLosesNothing_andWarns() throws {
+        var delivered = 0
+        var silence: [Bool] = []
+        composite.onSamplesCaptured = { delivered += $0.count }
+        composite.onSystemAudioSilenceChange = { silence.append($0) }
+        try composite.startRecording()
+
+        let second = 16_000
+        for i in 0..<20 {   // 麦克风录 20 秒,系统声音只来了前 3 秒
+            mic.onSamplesCaptured?(Array(repeating: 0.1, count: second))
+            if i < 3 { system.onSamplesCaptured?(Array(repeating: 0.2, count: second)) }
+        }
+        let samples = composite.stopRecording()
+
+        XCTAssertEqual(samples.count, 20 * second, "麦克风那份一秒不少")
+        XCTAssertEqual(samples[0], 0.3, accuracy: 1e-6)
+        XCTAssertEqual(samples[3 * second - 1], 0.3, accuracy: 1e-6)
+        XCTAssertTrue(samples[(3 * second)...].allSatisfy { abs($0 - 0.1) < 1e-6 }, "断了以后只剩麦克风,时间轴不错位")
+        XCTAssertEqual(delivered, samples.count, "实时送出去的和停止时交回的一样多")
+        XCTAssertEqual(silence, [true])
+    }
+
+    /// 断了又接上:提醒撤掉,两路继续混。
+    func test01e_systemComesBack_clearsWarning() throws {
+        var silence: [Bool] = []
+        composite.onSystemAudioSilenceChange = { silence.append($0) }
+        try composite.startRecording()
+        for _ in 0..<11 { mic.onSamplesCaptured?(Array(repeating: 0.1, count: 16_000)) }
+        system.onSamplesCaptured?(Array(repeating: 0.2, count: 16_000))
+        _ = composite.stopRecording()
+        XCTAssertEqual(silence, [true, false])
     }
 
     func test02_micStartFailure_rollsBackSystemAndRethrows() {

@@ -276,7 +276,7 @@ final class RecordingTranscriptionViewModel: ObservableObject {
                 if #available(macOS 14.4, *) {
                     switch source {
                     case .system:
-                        return SystemAudioTapRecorder()
+                        return SystemAudioWatchdog(SystemAudioTapRecorder())
                     case .mixed:
                         // 麦克风一路用新建实例:共享单例是热键听写在用的,绝不能挂到组合 recorder 上
                         let mic = AudioRecorder(helperBackendFactory: AudioRecorder.liveHelperBackendFactory)
@@ -286,7 +286,7 @@ final class RecordingTranscriptionViewModel: ObservableObject {
                         }
                         return CompositeAudioRecorder(
                             micRecorder: mic,
-                            systemRecorder: SystemAudioTapRecorder()
+                            systemRecorder: SystemAudioWatchdog(SystemAudioTapRecorder())
                         )
                     case .microphone:
                         break
@@ -970,9 +970,12 @@ final class RecordingTranscriptionViewModel: ObservableObject {
     }
 
     /// 自愈重启后由 AppState 启动钩子调用：以重启前的同一来源自动重新开录（不改用户记住的来源偏好）。
+    /// 只有接着录的这一场沿用重启前的来源；下一场回到用户设置的来源（重启前那场录音中可能刚改过设置）。
     func startAfterSelfHeal(source: RecordingAudioSource) {
+        let preferred = audioSource
         setAudioSource(source, persist: false)
         start()
+        audioSource = preferred
         if state == .loadingModel {
             selfHealNote = L("recording.note.micAutoRepaired")
         }

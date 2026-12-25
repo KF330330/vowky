@@ -19,6 +19,8 @@ enum SystemAudioRecorderError: Error, LocalizedError {
     case converterCreationFailed
     case ioProcCreationFailed(OSStatus)
     case deviceStartFailed(OSStatus)
+    /// 启动超过时限（见 `SystemAudioWatchdog`）。
+    case timedOut
 
     var errorDescription: String? {
         switch self {
@@ -30,7 +32,7 @@ enum SystemAudioRecorderError: Error, LocalizedError {
              .ioProcCreationFailed(let status),
              .deviceStartFailed(let status):
             return LL("recording.error.systemAudioTapFailed", Int(status))
-        case .converterCreationFailed:
+        case .converterCreationFailed, .timedOut:
             return LL("recording.error.systemAudioTapFailed", 0)
         }
     }
@@ -62,7 +64,7 @@ final class SystemAudioTapRecorder: AudioRecorderProtocol, SystemAudioSilenceRep
     var onSamplesCaptured: (([Float]) -> Void)?
     var onSystemAudioSilenceChange: ((Bool) -> Void)?
 
-    /// Core Audio 资源:只在 start / stop / deinit(调用方线程)读写,每次 start 全新建、stop 全销毁。
+    /// Core Audio 资源:只在 start / stop / deinit 读写(都在 `SystemAudioWatchdog` 的控制队列上),每次 start 全新建、stop 全销毁。
     private var tapID = SystemAudioTapRecorder.unknownObject
     private var aggregateID = SystemAudioTapRecorder.unknownObject
     private var ioProcID: AudioDeviceIOProcID?

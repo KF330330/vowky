@@ -74,6 +74,36 @@ final class AnalyticsServiceTests: XCTestCase {
         XCTAssertEqual(keys, ["event", "device_id", "app_version", "os_version", "data"])
     }
 
+    /// 首次启动时开关关着，以后再打开也不补发「安装」。
+    func testInstallWhileOff_isNeverSentLater() {
+        makeService().0.trackInstall()
+        AnalyticsService.setEnabled(true, defaults)
+        let (service, recorder) = makeService()
+        service.trackInstall()
+        XCTAssertFalse(recorder.events.contains("install"))
+    }
+
+    /// 有的事件在别的线程上报（麦克风换进程那条在音频队列上）：关掉一返回，就不能再发、也不能再冒出编号。
+    func testTurnedOffWhileOtherThreadsReport_nothingAfterReturn() {
+        let lock = NSLock()
+        var sent = 0
+        let service = AnalyticsService(defaults: defaults) { _, completion in
+            lock.lock(); sent += 1; lock.unlock()
+            completion(true)
+        }
+        for _ in 0..<50 {
+            AnalyticsService.setEnabled(true, defaults)
+            let group = DispatchGroup()
+            for _ in 0..<8 { DispatchQueue.global().async(group: group) { service.track("mic_helper_swap", data: ["result": "signal"]) } }
+            AnalyticsService.setEnabled(false, defaults)
+            lock.lock(); let atOff = sent; lock.unlock()
+            group.wait()
+            lock.lock(); let atEnd = sent; lock.unlock()
+            XCTAssertEqual(atOff, atEnd)
+            XCTAssertNil(defaults.string(forKey: deviceKey))
+        }
+    }
+
     func testTurnedOffMidway_stopsAtOnce_andNextTimeIsANewId() {
         AnalyticsService.setEnabled(true, defaults)
         let (service, recorder) = makeService()
