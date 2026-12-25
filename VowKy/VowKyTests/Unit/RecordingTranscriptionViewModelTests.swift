@@ -1000,6 +1000,26 @@ final class RecordingTranscriptionViewModelTests: XCTestCase {
         viewModel.cancel()
     }
 
+    /// 提醒亮了以后先暂停、调好设备再继续：声音回来，提醒照样要撤。
+    func testNoSamples_warningThenPauseResume_stillClears() async throws {
+        for source in [RecordingAudioSource.microphone, .system] {
+            let recorder = MockAudioRecorder()
+            let viewModel = makeViewModel(recorderFactory: { _ in recorder })
+            viewModel.noSamplesLimit = 0.4
+            viewModel.setAudioSource(source, persist: false)
+            viewModel.start()
+            try await waitUntil("recording starts") { viewModel.state == .recording }
+            let isWarning = { viewModel.micZeroWarning != nil || viewModel.systemAudioSilenceWarning }
+            try await waitUntil("warning appears", timeout: 5) { isWarning() }
+            viewModel.pause()
+            XCTAssertTrue(isWarning())
+            viewModel.resume()
+            recorder.onSamplesCaptured?([0.1])
+            try await waitUntil("warning clears", timeout: 5) { !isWarning() }
+            viewModel.cancel()
+        }
+    }
+
     /// 全零检测先亮的提醒由它自己撤：样本又来了不等于有声音，这里不能替它撤掉。
     func testNoSamples_doesNotTakeOverExistingWarning() async throws {
         let viewModel = makeViewModel()

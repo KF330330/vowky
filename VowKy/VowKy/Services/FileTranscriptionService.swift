@@ -136,7 +136,7 @@ final class FileTranscriptionService: FileTranscribing {
         } catch let error as FileTranscriptionError {
             throw error
         } catch {
-            NSLog("[VowKy][FileTranscription] 分离失败,降级无标签转写: \(error.localizedDescription)")
+            NSLog("[VowKy][FileTranscription] 分离失败,降级无标签转写: \(error.logCode)")
             return try await transcribePlain(url: url, progress: progress, diarizationFellBack: true)
         }
     }

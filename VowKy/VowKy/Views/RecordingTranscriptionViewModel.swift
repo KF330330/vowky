@@ -504,6 +504,7 @@ final class RecordingTranscriptionViewModel: ObservableObject {
         }
         // 麦克风全零上报：同样的会话 ID + 接收窗口守卫（回调在录音器处理队列上，不在主线程）
         micZeroWarning = nil
+        isReportingNoSamples = false   // 只在开新一场时清：暂停再继续要接着认，声音回来才撤得掉
         if let reporter = audioRecorder as? MicDigitalZeroReporting {
             reporter.onMicDigitalZeroChange = { [weak self] event in
                 Task { @MainActor in
@@ -1113,7 +1114,7 @@ final class RecordingTranscriptionViewModel: ObservableObject {
                 timedBlocks: timedBlocks
             )
         } catch {
-            NSLog("[VowKy][Recording] 分离后处理失败，使用无标签文稿: \(error.localizedDescription)")
+            NSLog("[VowKy][Recording] 分离后处理失败，使用无标签文稿: \(error.logCode)")
             if isActive(operationID) {
                 diarizationNote = L("diarization.note.fallback")
             }
@@ -1175,7 +1176,7 @@ final class RecordingTranscriptionViewModel: ObservableObject {
             guard isActive(operationID) else { return nil }
             return Self.makeAnalyzerOutcome(TimedTranscript(text: text, blocks: []))
         } catch {
-            NSLog("[VowKy][Recording] 极速引擎终稿失败，回退本地引擎终稿: \(error.localizedDescription)")
+            NSLog("[VowKy][Recording] 极速引擎终稿失败，回退本地引擎终稿: \(error.logCode)")
             if isActive(operationID) {
                 engineNote = L("recording.note.analyzerFallback")
             }
@@ -1745,7 +1746,6 @@ final class RecordingTranscriptionViewModel: ObservableObject {
     private func startTimer() {
         stopTimer()
         lastSamplesAt = ProcessInfo.processInfo.systemUptime
-        isReportingNoSamples = false
         timer = Timer.scheduledTimer(withTimeInterval: 0.1, repeats: true) { [weak self] _ in
             Task { @MainActor in
                 guard let self else { return }

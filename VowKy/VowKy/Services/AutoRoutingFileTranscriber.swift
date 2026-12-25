@@ -54,7 +54,7 @@ final class AutoRoutingFileTranscriber: FileTranscribing {
                 throw CancellationError()
             } catch {
                 // 资产缺失/不支持/极速失败 → 回落本地切块路径（本地再失败才把错误抛给用户）
-                NSLog("[VowKy][AutoRoute] 极速引擎转录失败，回落本地切块路径: \(error.localizedDescription)")
+                NSLog("[VowKy][AutoRoute] 极速引擎转录失败，回落本地切块路径: \(error.logCode)")
             }
         }
         return try await senseVoiceService.transcribe(url: url, progress: progress)
@@ -90,7 +90,7 @@ final class AutoRoutingFileTranscriber: FileTranscribing {
             throw CancellationError()
         } catch {
             // 探测失败不致命：按无信号处理，走本地路径
-            NSLog("[VowKy][AutoRoute] 语言探测失败，走本地路径: \(error.localizedDescription)")
+            NSLog("[VowKy][AutoRoute] 语言探测失败，走本地路径: \(error.logCode)")
             return .keepSenseVoice(.noSignal)
         }
     }
