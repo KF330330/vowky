@@ -163,7 +163,7 @@ final class AppState: ObservableObject {
             return await AnalyzerAutoDictation.recognize(
                 samples: samples,
                 sampleRate: 16000,
-                senseVoice: { [weak self] in await self?.senseVoiceRecognizeWithRetry(samples: $0) ?? nil },
+                senseVoice: { [weak self] in await self?.senseVoiceRecognizeInChunks(samples: $0) ?? nil },
                 context: autoContext
             )
         }
@@ -173,7 +173,7 @@ final class AppState: ObservableObject {
             }
             CrashLogger.log("[Recognize] SpeechAnalyzer dictation failed, falling back to SenseVoice")
         }
-        return await senseVoiceRecognizeWithRetry(samples: samples)
+        return await senseVoiceRecognizeInChunks(samples: samples)
     }
 
     /// SenseVoice 识别（含 helper 崩溃重试一次），手动/auto 两路共用；保全判据（isReady）唯一来源不动。
@@ -186,6 +186,38 @@ final class AppState: ObservableObject {
             result = await speechRecognizer.recognize(samples: samples, sampleRate: 16000)
         }
         return result
+    }
+
+    /// 标准引擎一次听超过 30 秒会丢字，严重时整段写成碎片（见 `RecordingTranscriptionEngine`）：说得快、混英文、背后有人说话时，
+    /// 合成语音量过，整段给比切开给少写一到两成（2026-12-26）。所以长话在安静处切成 30 秒以内的几段；30 秒以内和原来一样。
+    private func senseVoiceRecognizeInChunks(samples: [Float]) async -> String? {
+        guard samples.count > 30 * 16_000 else { return await senseVoiceRecognizeWithRetry(samples: samples) }
+        var chunks = FileTranscriptionService.makeChunks(samples: samples, sampleRate: 16_000, targetDuration: 27).map(\.samples)
+        // 最后剩下不到半秒的并进前一块（加起来仍不到 30 秒）：太短的声音单独给它，会凭空写字
+        if chunks.count > 1, let tail = chunks.last, tail.count < 8_000 {
+            chunks.removeLast()
+            chunks[chunks.count - 1] += tail
+        }
+        var parts: [String] = []
+        for chunk in chunks {
+            if let part = await senseVoiceRecognizeWithRetry(samples: chunk) {
+                parts.append(part)
+            } else if !speechRecognizer.isReady {
+                return nil   // 识别进程坏了：不交半截，照原来的办法把整段录音留下来
+            }
+        }
+        return parts.isEmpty ? nil : Self.joinDictationParts(parts)
+    }
+
+    /// 各段拼回一句：中文直接接，两边都是英文、数字时补一个空格。
+    static func joinDictationParts(_ parts: [String]) -> String {
+        parts.reduce(into: "") { whole, part in
+            if let last = whole.last, let first = part.first, last.isASCII, first.isASCII,
+               !last.isWhitespace, first.isLetter || first.isNumber {
+                whole += " "
+            }
+            whole += part
+        }
     }
 
     // MARK: - Setup (called once at app launch)
@@ -649,7 +681,7 @@ final class AppState: ObservableObject {
 
             // 标点由 SenseVoice 识别(use_itn)直接产出，无需额外标点步骤。
             let finalText = text
-            print("[VowKy][AppState] Final text: \(finalText)")
+            print("[VowKy][AppState] Final text: \(finalText.count) chars")
 
             // Valid result: insert text and return to idle
             recordRecognitionResult(text: finalText, sourceType: "voice")

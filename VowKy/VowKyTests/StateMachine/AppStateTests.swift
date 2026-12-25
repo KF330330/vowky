@@ -63,6 +63,62 @@ final class AppStateTests: XCTestCase {
         XCTAssertEqual(mockRecorder.stopCallCount, 1)
     }
 
+    // MARK: - 一口气说超过 30 秒
+
+    /// 标准引擎一次吃超过 30 秒会丢字：切成 30 秒以内的几段给它，一个样本不漏，拼回一句。
+    func testLongDictation_isRecognizedInChunks() async throws {
+        mockRecorder.samplesResult = (0..<(70 * 16_000)).map { Float(($0 % 100) + 1) / 1000 }
+        mockRecognizer.queuedRecognizeResults = ["第一段。", "second part", "third 3"]
+        appState.handleHotkeyToggle()
+        appState.handleHotkeyToggle()
+        try await waitForIdle()
+
+        XCTAssertEqual(mockRecognizer.receivedSamples.count, 3)
+        XCTAssertTrue(mockRecognizer.receivedSamples.allSatisfy { $0.count <= 30 * 16_000 }, "\(mockRecognizer.receivedSamples.map(\.count))")
+        XCTAssertEqual(mockRecognizer.receivedSamples.flatMap { $0 }, mockRecorder.samplesResult, "一个样本都不能少、不能重")
+        XCTAssertEqual(appState.lastResult, "第一段。second part third 3")
+    }
+
+    /// 切完只剩一丁点尾巴：并进前一块，不单独拿去认（太短的声音会认出凭空的字）。
+    func testLongDictation_tinyTailJoinsPreviousChunk() async throws {
+        mockRecorder.samplesResult = Array(repeating: 0.1, count: 54 * 16_000 + 4_800)
+        appState.handleHotkeyToggle()
+        appState.handleHotkeyToggle()
+        try await waitForIdle()
+        XCTAssertEqual(mockRecognizer.receivedSamples.map(\.count), [27 * 16_000, 27 * 16_000 + 4_800])
+    }
+
+    func testThirtySecondDictation_isNotSplit() async throws {
+        mockRecorder.samplesResult = Array(repeating: 0.1, count: 30 * 16_000)
+        appState.handleHotkeyToggle()
+        appState.handleHotkeyToggle()
+        try await waitForIdle()
+        XCTAssertEqual(mockRecognizer.receivedSamples.map(\.count), [30 * 16_000])
+    }
+
+    /// 切到一半识别进程坏了：不交半截，当成整段没认成（录音照原来的办法留下来）。
+    func testLongDictation_helperDiesMidway_deliversNothing() async throws {
+        mockRecorder.samplesResult = Array(repeating: 0.1, count: 70 * 16_000)
+        var calls = 0
+        mockRecognizer.recognizeResultProvider = { [unowned self] _ in
+            calls += 1
+            guard calls > 1 else { return "第一段。" }
+            self.mockRecognizer.isReady = false
+            return nil
+        }
+        appState.handleHotkeyToggle()
+        appState.handleHotkeyToggle()
+        try await waitForIdle()
+        XCTAssertNil(appState.lastResult)
+        XCTAssertEqual(calls, 3, "第二段失败后照原来的办法重试一次，之后不再往下喂")
+    }
+
+    private func waitForIdle() async throws {
+        let deadline = Date().addingTimeInterval(UnattendedRun.patience(5))
+        while appState.state != .idle, Date() < deadline { try await Task.sleep(nanoseconds: 20_000_000) }
+        XCTAssertEqual(appState.state, .idle)
+    }
+
     // MARK: - #29: recognizing 中 toggle → 忽略
 
     func test04_toggleDuringRecognizingIsIgnored() {

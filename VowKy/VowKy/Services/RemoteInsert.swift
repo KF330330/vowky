@@ -24,7 +24,10 @@ import ApplicationServices
 /// - 发送端 `remoteInsert.sshHosts`：ssh 主机名或别名，逗号分隔、按顺序试（如 "studio,studio-ts"）。
 ///   这也是整套远程出字的开关：空（默认）= 不启用，查看器在前台时照旧本机出字，和没有这套功能时一模一样
 ///   （`TextOutputService.strategy` 的 `remoteEnabled`）。
-/// - 接收端 `remoteInsert.receive`：true 才接收。默认关：开着时本机任何程序都能经这条通知往前台打字。
+/// - 接收端 `remoteInsert.receive`：true 才接收，默认关。开着时本机任何程序都能经这条通知、借 VowKy 的辅助功能授权往前台打字，
+///   所以只认系统级设置（/Library/Preferences，要管理员密码才写得进去）：
+///   `sudo defaults write /Library/Preferences/com.vowky.app remoteInsert.receive -bool true`。
+///   写在用户自己偏好里的不算数：那里任何程序都能改，等于谁都能替用户打开。
 enum RemoteInsert {
     static let notificationName = Notification.Name("com.vowky.remoteInsert")
     static let hostsKey = "remoteInsert.sshHosts"
@@ -148,8 +151,13 @@ enum RemoteInsert {
             .filter { !$0.isEmpty }
     }
 
-    static func isReceiveEnabled(_ defaults: UserDefaults = .standard) -> Bool {
-        defaults.bool(forKey: receiveKey)
+    static func isReceiveEnabled(systemValue: (String) -> Any? = RemoteInsert.systemPreference) -> Bool {
+        systemValue(receiveKey) as? Bool ?? false
+    }
+
+    /// 只读 /Library/Preferences/com.vowky.app.plist，不看用户自己的偏好。
+    static func systemPreference(_ key: String) -> Any? {
+        CFPreferencesCopyValue(key as CFString, "com.vowky.app" as CFString, kCFPreferencesAnyUser, kCFPreferencesCurrentHost)
     }
 
     // MARK: - 回执
@@ -477,7 +485,7 @@ enum RemoteInsert {
 
 /// 接收端：收到一句就在本机出字。带编号的（新发送端）打完回执；同一编号只打一次，重复的照第一次的结果再回。
 /// 回执的「成功」只到「打字动作执行了」：目标程序最后有没有把字显示出来，这里看不到。
-/// 接收开关关着时什么都不回（发送端算没应答），开着时任何本机程序都能经这条通知往前台打字，所以默认关。
+/// 接收开关关着时什么都不回（发送端算没应答），开着时任何本机程序都能经这条通知往前台打字，所以默认关、且要管理员密码才开得了。
 @MainActor
 final class RemoteInsertReceiver {
     /// 回执里没打的原因：固定的英文词，发送端只认、只记它们。

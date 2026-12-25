@@ -5,6 +5,21 @@ import XCTest
 /// 这是 ONNX 移出主进程后新增的关键正确性面,必须有覆盖。
 final class SpeechIPCWireTests: XCTestCase {
 
+    // MARK: - 对方死了还在写
+
+    /// 识别进程死的瞬间正好在给它写数据：只算写失败，不能让整个 App 收到 SIGPIPE 退出。
+    func testWriteToDeadHelper_failsWithoutSigpipe() {
+        struct Hits { static var count: Int32 = 0 }
+        Hits.count = 0
+        let previous = signal(SIGPIPE) { _ in Hits.count += 1 }
+        defer { signal(SIGPIPE, previous) }
+
+        let pipe = HelperTransport.makeStdinPipe()
+        try? pipe.fileHandleForReading.close()
+        XCTAssertFalse(SpeechIPCWire.writeFrame(fd: pipe.fileHandleForWriting.fileDescriptor, payload: Data(count: 1024)))
+        XCTAssertEqual(Hits.count, 0, "收到 SIGPIPE 就等于正式版整个退出")
+    }
+
     // MARK: - 编解码往返
 
     func testRecognizeRequestRoundTrip() {

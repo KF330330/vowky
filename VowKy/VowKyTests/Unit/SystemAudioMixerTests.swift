@@ -154,6 +154,35 @@ final class SystemAudioMixerTests: XCTestCase {
         XCTAssertTrue(mixer.drainMixed().isEmpty)
     }
 
+    /// 一路先来、另一路晚到:晚到的那一刻把先来的多出来的放掉,之后两路的「现在」对在一起。
+    func test15d_alignBeforePush_lateStreamLinesUpWithNow() {
+        let mixer = StreamFIFOMixer(streamCount: 2)
+        XCTAssertTrue(mixer.alignBeforePush(streamIndex: 1, incoming: 100).isEmpty)
+        mixer.push(streamIndex: 1, samples: Array(repeating: 0.25, count: 100))
+
+        let lead = mixer.alignBeforePush(streamIndex: 0, incoming: 30)
+        XCTAssertEqual(lead, Array(repeating: 0.25, count: 70), "先放出 70 个,留下和这一批等长的 30 个")
+        mixer.push(streamIndex: 0, samples: Array(repeating: 0.5, count: 30))
+        XCTAssertEqual(mixer.drainMixed(), Array(repeating: 0.75, count: 30))
+
+        // 两路都来过以后不再动,正常抖动照旧靠共同长度对齐
+        mixer.push(streamIndex: 1, samples: Array(repeating: 0.25, count: 50))
+        XCTAssertTrue(mixer.alignBeforePush(streamIndex: 0, incoming: 10).isEmpty)
+    }
+
+    /// 断过又接上:按停摆放行过的那路,再来时也要重新对齐。
+    func test15e_alignBeforePush_afterStall() {
+        let mixer = StreamFIFOMixer(streamCount: 2, maxDepth: 10)
+        for index in 0...1 { _ = mixer.alignBeforePush(streamIndex: index, incoming: 1); mixer.push(streamIndex: index, samples: [0.1]) }
+        XCTAssertEqual(mixer.drainMixed().count, 1)
+        mixer.push(streamIndex: 0, samples: Array(repeating: 0.5, count: 11))
+        XCTAssertEqual(mixer.drainMixed().count, 11, "1 路停摆,放行")
+        mixer.push(streamIndex: 0, samples: Array(repeating: 0.5, count: 8))
+        XCTAssertEqual(mixer.alignBeforePush(streamIndex: 1, incoming: 3).count, 5)
+        mixer.push(streamIndex: 1, samples: Array(repeating: 0.25, count: 3))
+        XCTAssertEqual(mixer.drainMixed(), Array(repeating: 0.75, count: 3))
+    }
+
     func test16_flushRemainder_padsShorterStreamWithSilence() {
         let mixer = StreamFIFOMixer(streamCount: 2)
         mixer.push(streamIndex: 0, samples: Array(repeating: 0.5, count: 4))

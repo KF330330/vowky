@@ -191,7 +191,12 @@ final class TextOutputStrategyTests: XCTestCase {
     }
 
     func testReceive_offByDefault() {
-        XCTAssertFalse(RemoteInsert.isReceiveEnabled(suite()))
+        XCTAssertFalse(RemoteInsert.isReceiveEnabled(systemValue: { _ in nil }))
+    }
+
+    func testReceive_onOnlyWhenSystemPreferenceSaysSo() {
+        XCTAssertTrue(RemoteInsert.isReceiveEnabled(systemValue: { $0 == RemoteInsert.receiveKey ? true : nil }))
+        XCTAssertFalse(RemoteInsert.isReceiveEnabled(systemValue: { _ in "yes" }), "只认真正的布尔值")
     }
 
     // MARK: - ssh 参数（远端脚本和回执约定见 RemoteInsertAckTests）

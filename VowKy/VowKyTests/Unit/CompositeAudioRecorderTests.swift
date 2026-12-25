@@ -95,8 +95,38 @@ final class CompositeAudioRecorderTests: XCTestCase {
         try composite.startRecording()
         for _ in 0..<11 { mic.onSamplesCaptured?(Array(repeating: 0.1, count: 16_000)) }
         system.onSamplesCaptured?(Array(repeating: 0.2, count: 16_000))
-        _ = composite.stopRecording()
+        let samples = composite.stopRecording()
         XCTAssertEqual(silence, [true, false])
+        XCTAssertEqual(samples.count, 11 * 16_000)
+        XCTAssertEqual(samples[10 * 16_000 - 1], 0.1, accuracy: 1e-6)
+        XCTAssertEqual(samples[10 * 16_000], 0.3, accuracy: 1e-6, "接回来的声音和麦克风的「现在」对上")
+    }
+
+    /// 系统声音先起、麦克风晚 1 秒才来:先来的那 1 秒照样录进去,之后两路对齐,不会一直错开 1 秒。
+    func test01f_systemLeads_thenAligned() throws {
+        try composite.startRecording()
+        for _ in 0..<10 { system.onSamplesCaptured?(Array(repeating: 0.2, count: 1_600)) }
+        for _ in 0..<10 {
+            mic.onSamplesCaptured?(Array(repeating: 0.1, count: 1_600))
+            system.onSamplesCaptured?(Array(repeating: 0.2, count: 1_600))
+        }
+        let samples = composite.stopRecording()
+        XCTAssertEqual(samples[14_399], 0.2, accuracy: 1e-6)
+        XCTAssertEqual(samples[14_400], 0.3, accuracy: 1e-6)
+        XCTAssertLessThanOrEqual(samples.count, 14_400 + 11 * 1_600)
+        XCTAssertGreaterThanOrEqual(samples.count, 14_400 + 10 * 1_600)
+    }
+
+    /// 录到一半麦克风断了(耳机没电、USB 拔了):有系统声音在,波形照动,要亮提醒;已录的留着,不能当空录音丢掉。
+    func test01g_micStopsMidway_warns_andClearsWhenBack() throws {
+        let (reported, box) = collectMicZeroEvents(expected: 2)
+        try composite.startRecording()
+        mic.onSamplesCaptured?(Array(repeating: 0.1, count: 16_000))
+        for _ in 0..<12 { system.onSamplesCaptured?(Array(repeating: 0.2, count: 16_000)) }
+        mic.onSamplesCaptured?(Array(repeating: 0.1, count: 16_000))
+        wait(for: [reported], timeout: 5)
+        XCTAssertEqual(box.events, [.detected(neverHadSignal: false), .cleared])
+        XCTAssertEqual(composite.stopRecording().count, 12 * 16_000, "系统声音一秒不少")
     }
 
     func test02_micStartFailure_rollsBackSystemAndRethrows() {

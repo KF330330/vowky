@@ -94,6 +94,28 @@ private final class SyntheticMicBackend: MicCaptureBackend {
     }
 }
 
+/// 真麦克风的块大小：48 kHz、每块 512 帧，一口气送完 `seconds` 秒。
+private final class SmallBlockBackend: MicCaptureBackend {
+    private let queue = DispatchQueue(label: "test.smallblock.mic")
+    private let blocks: Int
+    private let format = AVAudioFormat(commonFormat: .pcmFormatFloat32, sampleRate: 48_000, channels: 1, interleaved: false)!
+
+    init(seconds: Int) { blocks = seconds * 48_000 / 512 }
+    var nativeFormat: AVAudioFormat? { format }
+
+    func start(onBuffer: @escaping (AVAudioPCMBuffer) -> Void) throws {
+        queue.async { [format, blocks] in
+            for _ in 0..<blocks {
+                guard let buffer = AVAudioPCMBuffer(pcmFormat: format, frameCapacity: 512), let data = buffer.floatChannelData else { return }
+                buffer.frameLength = 512
+                for i in 0..<512 { data[0][i] = 0.3 }
+                onBuffer(buffer)
+            }
+        }
+    }
+    func stop() { queue.sync {} }
+}
+
 /// 跨线程累计 onSamplesCaptured 的小工具。
 private final class SampleCollector {
     private let lock = NSLock()
@@ -118,6 +140,18 @@ private final class SampleCollector {
 // MARK: - 测试
 
 final class AudioRecorderWatchdogTests: XCTestCase {
+
+    /// 重采样不能每块少给零头：原来每秒少约 62 个样本，混合录音的两路约 8.5 分钟就差满 2 秒。
+    func testResampling_smallBlocks_noSamplesLost() throws {
+        let recorder = AudioRecorder(
+            backendFactory: { SmallBlockBackend(seconds: 60) },
+            timeouts: .init(start: 60, stop: 60),
+            authorizationStatusProvider: { .authorized },
+            accessRequester: { $0(true) }
+        )
+        try recorder.startRecording()
+        XCTAssertEqual(recorder.stopRecording().count, 60 * 16_000, accuracy: 100)
+    }
 
     /// 权限状态一律注入，本类不碰宿主真实 TCC 状态（宿主刚启动的头几十毫秒
     /// AVCaptureDevice.authorizationStatus 会先回 .notDetermined，实测会把注入假后端的用例也挡掉）。

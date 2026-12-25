@@ -105,6 +105,13 @@ final class HelperTransport: @unchecked Sendable {
         return true
     }
 
+    /// 辅助进程正好在给它写数据时死掉的话，写入只报错：不设的话整个 App 会收到 SIGPIPE，跟着一起退出。
+    static func makeStdinPipe() -> Pipe {
+        let pipe = Pipe()
+        _ = fcntl(pipe.fileHandleForWriting.fileDescriptor, F_SETNOSIGPIPE, 1)
+        return pipe
+    }
+
     private func spawnLocked() -> Bool {
         let now = Date()
         spawnTimestamps = spawnTimestamps.filter { now.timeIntervalSince($0) < Self.spawnWindow }
@@ -122,7 +129,7 @@ final class HelperTransport: @unchecked Sendable {
 
         let proc = Process()
         proc.executableURL = url
-        let stdinPipe = Pipe()
+        let stdinPipe = Self.makeStdinPipe()
         let stdoutPipe = Pipe()
         proc.standardInput = stdinPipe
         proc.standardOutput = stdoutPipe

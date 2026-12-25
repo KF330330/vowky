@@ -16,18 +16,20 @@ final class CompositeAudioRecorder: AudioRecorderProtocol, SystemAudioSilenceRep
     private var mixer = StreamFIFOMixer(streamCount: 2)
     /// 只在 processingQueue 上访问。系统声音一路本场出现过任一非零样本即置 true,每次 start 重置。
     private var systemHadSignal = false
-    /// 只在 processingQueue 上访问。麦克风还在来、系统声音一路却一个样本都没来,攒了多少个麦克风样本。
-    /// 没声音在放时系统声音一路照样送全零样本(那种由它自己的静音告警管);连样本都不来 = 中途断了(换输出设备、tap 失效)。
+    /// 以下四个只在 processingQueue 上访问。一路还在来、另一路却一个样本都没来,攒了多少个样本。
+    /// 没声音时两路照样送全零样本(那种由各自的全零检测管);连样本都不来 = 中途断了(换设备、耳机没电、tap 失效)。
     private var micSamplesSinceSystem = 0
+    private var systemSamplesSinceMic = 0
     private var isReportingSystemStall = false
+    private var isReportingMicStall = false
 
     private var recordedSamples: [Float] = []
     private var _isPaused = false
 
     private static let micStreamIndex = 0
     private static let systemStreamIndex = 1
-    /// 断流多久亮「未检测到系统声音」:10 秒(16k),和系统声音自己的静音告警一致。
-    private static let systemStallSamples = 160_000
+    /// 断流多久亮提醒:10 秒(16k),和系统声音自己的静音告警一致。
+    private static let stallSamples = 160_000
 
     var onSamplesCaptured: (([Float]) -> Void)?
     var onSystemAudioSilenceChange: ((Bool) -> Void)?
@@ -72,7 +74,9 @@ final class CompositeAudioRecorder: AudioRecorderProtocol, SystemAudioSilenceRep
             mixer = StreamFIFOMixer(streamCount: 2)
             systemHadSignal = false
             micSamplesSinceSystem = 0
+            systemSamplesSinceMic = 0
             isReportingSystemStall = false
+            isReportingMicStall = false
         }
 
         // 系统声音先起。起不来(没授权、输出设备不支持、卡住超时)不能连累麦克风:没选过来源的人默认就是混合,
@@ -145,27 +149,43 @@ final class CompositeAudioRecorder: AudioRecorderProtocol, SystemAudioSilenceRep
                samples.contains(where: { $0 != 0 }) {
                 self.systemHadSignal = true
             }
-            self.trackSystemStall(streamIndex: streamIndex, samples: samples)
+            self.trackStall(streamIndex: streamIndex, samples: samples)
+            self.emit(self.mixer.alignBeforePush(streamIndex: streamIndex, incoming: samples.count))
             self.mixer.push(streamIndex: streamIndex, samples: samples)
             self.emit(self.mixer.drainMixed())
         }
     }
 
-    /// 只在 processingQueue 上调用。系统声音一路中途断流时亮提醒,又来了真声音才撤掉(接回来的还是全零,提醒照旧成立)。
-    /// 断流不影响麦克风:混音器等满 2 秒就按静音补齐放行,停止时再清尾,麦克风一个样本都不丢。
-    private func trackSystemStall(streamIndex: Int, samples: [Float]) {
+    /// 只在 processingQueue 上调用。一路中途断流时亮提醒,又来了真声音才撤掉(接回来的还是全零,提醒照旧成立)。
+    /// 断流不影响另一路:混音器等满 2 秒就按静音补齐放行,停止时再清尾,在录的那路一个样本都不丢。
+    private func trackStall(streamIndex: Int, samples: [Float]) {
         guard !samples.isEmpty else { return }
+        let hasSignal = { samples.contains { $0 != 0 } }
         if streamIndex == Self.systemStreamIndex {
             micSamplesSinceSystem = 0
-            guard isReportingSystemStall, samples.contains(where: { $0 != 0 }) else { return }
-            isReportingSystemStall = false
-            onSystemAudioSilenceChange?(false)
+            systemSamplesSinceMic += samples.count
+            if isReportingSystemStall, hasSignal() {
+                isReportingSystemStall = false
+                onSystemAudioSilenceChange?(false)
+            }
+            // 有系统声音在,波形照样动,麦克风断了从界面上看不出来。已录到的内容要留着,所以恒报「录到过」
+            if !isReportingMicStall, systemSamplesSinceMic >= Self.stallSamples {
+                isReportingMicStall = true
+                CrashLogger.log("[Composite] microphone stream stopped mid-session — system audio keeps recording")
+                onMicDigitalZeroChange?(.detected(neverHadSignal: false))
+            }
         } else {
+            systemSamplesSinceMic = 0
             micSamplesSinceSystem += samples.count
-            guard !isReportingSystemStall, micSamplesSinceSystem >= Self.systemStallSamples else { return }
-            isReportingSystemStall = true
-            CrashLogger.log("[Composite] system audio stream stopped mid-session — microphone keeps recording")
-            onSystemAudioSilenceChange?(true)
+            if isReportingMicStall, hasSignal() {
+                isReportingMicStall = false
+                onMicDigitalZeroChange?(.cleared)
+            }
+            if !isReportingSystemStall, micSamplesSinceSystem >= Self.stallSamples {
+                isReportingSystemStall = true
+                CrashLogger.log("[Composite] system audio stream stopped mid-session — microphone keeps recording")
+                onSystemAudioSilenceChange?(true)
+            }
         }
     }
 

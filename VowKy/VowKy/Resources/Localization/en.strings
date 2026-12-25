@@ -338,7 +338,7 @@
 "recording.audioSource.help" = "Choose the audio source. For online meetings pick \"Mic + System Audio\": the mic captures you, system audio captures the other side. Headphones give the best result; speakers also work.";
 "recording.error.systemAudioPermissionDenied" = "Cannot record system audio: allow VowKy in System Settings → Privacy & Security → Screen & System Audio Recording, then start again";
 "recording.error.systemAudioTapFailed" = "System audio capture failed to initialize (error %lld). If the recording permission was denied, allow VowKy in System Settings → Privacy & Security → Screen & System Audio Recording and start again, or use the Microphone source";
-"recording.systemAudio.silenceWarning" = "No system audio detected: it may not be authorized, or nothing is playing. If never authorized, allow VowKy in System Settings → Privacy & Security → Screen & System Audio Recording";
+"recording.systemAudio.silenceWarning" = "No system audio detected: it may not be authorized, or nothing is playing. If never authorized, allow VowKy in System Settings → Privacy & Security → Screen & System Audio Recording, then stop and start a new recording";
 "recording.micZero.autoRelaunching" = "No microphone data. VowKy is repairing itself and will restart recording…";
 "recording.micZero.midSessionWarning" = "The microphone stopped delivering audio (all zeros).";
 "recording.micZero.repairButton" = "Repair & Restart Recording";

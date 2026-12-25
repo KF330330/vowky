@@ -695,6 +695,42 @@ final class RecordingTranscriptionViewModelTests: XCTestCase {
         XCTAssertEqual(viewModel.transcriptText, "第一句。第二句。")
     }
 
+    /// 图片源在断开的网络盘、没下载的云盘上，复制一直不返回：到时限就不等了，文稿照写、录音照留，提示没插成；
+    /// 下一场照常能录能插图；迟到的复制自己删掉文件，不留孤儿。
+    func testStuckImageCopy_doesNotHoldTranscript_norNextSession() async throws {
+        let gated = GatedFileManager(blocked: ["stuck.png"])
+        addTeardownBlock { gated.release("stuck.png") }   // 中途断言失败也要放行，别留一个卡死的线程
+        let sources = try makeSourceImages(["stuck.png", "ok.png"])
+        mockRecorder.samplesToEmitOnStart = [Array(repeating: Float(0.1), count: 32_000)]
+        mockFinalRecognizer.recognizeResult = "终稿"
+        let viewModel = makeViewModel(imageAssetStore: RecordingImageAssetStore(fileManager: gated))
+        viewModel.imageWorkLimit = 0.3
+
+        viewModel.start()
+        try await waitUntil("recording starts") { viewModel.state == .recording }
+        viewModel.insertImages(urls: [sources[0]], anchorSeconds: 1, displaySeconds: 1)
+        viewModel.stop()
+        try await waitUntil("completes without the stuck image", timeout: 10) { viewModel.state == .completed }
+        let first = try XCTUnwrap(viewModel.output)
+        XCTAssertEqual(try String(contentsOf: first.textURL), "终稿")
+        XCTAssertTrue(FileManager.default.fileExists(atPath: first.audioURL.path))
+        XCTAssertEqual(viewModel.imageNote, L("recording.note.imageCopyFailed", 1))
+        XCTAssertEqual(viewModel.pendingImageInsertions, 0, "不等了，转圈也要停")
+
+        viewModel.start()
+        try await waitUntil("next session starts", timeout: 10) { viewModel.state == .recording }
+        viewModel.insertImages(urls: [sources[1]], anchorSeconds: 1, displaySeconds: 1)
+        await viewModel.awaitPendingImageWork()
+        XCTAssertEqual(viewModel.insertedImages.map(\.originalName), ["ok.png"])
+        viewModel.cancel()
+
+        gated.release("stuck.png")
+        try await waitUntil("late copy finishes", timeout: 10) { gated.isCompleted("stuck.png") }
+        try await waitUntil("late copy cleans up", timeout: 10) {
+            !FileManager.default.fileExists(atPath: RecordingImageAssetStore.assetsDirectoryURL(for: first.textURL).path)
+        }
+    }
+
     func testAnalyzerTimedFinalPassZeroImagesWritesTextVerbatim() async throws {
         let analyzerPass = MockTimedAnalyzerFinalPassTranscribing(TimedTranscript(
             text: "第一句。第二句。\n第三句。",

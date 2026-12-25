@@ -68,6 +68,77 @@ final class SystemAudioTapRecorder: AudioRecorderProtocol, SystemAudioSilenceRep
     private var tapID = SystemAudioTapRecorder.unknownObject
     private var aggregateID = SystemAudioTapRecorder.unknownObject
     private var ioProcID: AudioDeviceIOProcID?
+    /// 采样率变化的监听,停止时要拿同一个闭包去撤。
+    private var rateListener: AudioObjectPropertyListenerBlock?
+
+    /// 重采样用的一套,只在 ioQueue 上读写。录到一半输出设备可能换采样率(AirPods 一开麦就从 48k 变成通话用的低采样率),
+    /// 照开录时的采样率一直算下去,对方的声音会变快变调、和麦克风越错越开。
+    final class Resampling {
+        let target: AVAudioFormat
+        private var mono: AVAudioFormat
+        private var converter: AVAudioConverter
+
+        init?(sourceRate: Double, targetRate: Double) {
+            guard let target = SystemAudioTapRecorder.monoFloat(targetRate),
+                  let mono = SystemAudioTapRecorder.monoFloat(sourceRate),
+                  let converter = AVAudioConverter(from: mono, to: target) else { return nil }
+            self.target = target
+            self.mono = mono
+            self.converter = converter
+        }
+
+        /// 采样率真变了、也换成了才返回 true。
+        func switchSource(to rate: Double) -> Bool {
+            guard rate > 0, rate != mono.sampleRate,
+                  let mono = SystemAudioTapRecorder.monoFloat(rate),
+                  let converter = AVAudioConverter(from: mono, to: target) else { return false }
+            self.mono = mono
+            self.converter = converter
+            return true
+        }
+
+        /// 把一批单声道样本换到目标采样率。
+        func convert(_ samples: [Float]) -> [Float]? {
+            guard let inputBuffer = AVAudioPCMBuffer(pcmFormat: self.mono,
+                                                     frameCapacity: AVAudioFrameCount(samples.count)),
+                  let inputData = inputBuffer.floatChannelData else { return nil }
+            inputBuffer.frameLength = AVAudioFrameCount(samples.count)
+            samples.withUnsafeBufferPointer { source in
+                if let base = source.baseAddress {
+                    inputData[0].update(from: base, count: samples.count)
+                }
+            }
+
+            // 容量必须向上取整再留 2 帧余量:48k→16k 每周期理论产出 170.67 帧,向下取整会把零头
+            // 永久留在转换器内部(每秒欠约 4ms),长会话累积到超出混音 FIFO 的 2s 容限、打穿两路对齐。
+            // 多给的余量让上一周期的残帧在下一周期被一并吐出,平均产出率与理论值持平。
+            let ratio = target.sampleRate / self.mono.sampleRate
+            let capacity = AVAudioFrameCount(ceil(Double(samples.count) * ratio)) + 2
+            guard let outputBuffer = AVAudioPCMBuffer(pcmFormat: target, frameCapacity: capacity) else { return nil }
+
+            var error: NSError?
+            var hasProvided = false
+            converter.convert(to: outputBuffer, error: &error) { _, outStatus in
+                if hasProvided {
+                    outStatus.pointee = .noDataNow
+                    return nil
+                }
+                hasProvided = true
+                outStatus.pointee = .haveData
+                return inputBuffer
+            }
+            if let error {
+                NSLog("[VowKy][SysAudio] Converter error: \(error)")
+                return nil
+            }
+            guard let outputData = outputBuffer.floatChannelData else { return nil }
+            return Array(UnsafeBufferPointer(start: outputData[0], count: Int(outputBuffer.frameLength)))
+        }
+    }
+
+    private static func monoFloat(_ rate: Double) -> AVAudioFormat? {
+        AVAudioFormat(commonFormat: .pcmFormatFloat32, sampleRate: rate, channels: 1, interleaved: false)
+    }
 
     /// 静音检测状态:只在 processingQueue 上读写。
     private var consecutiveSilentSamples = 0
@@ -162,25 +233,13 @@ final class SystemAudioTapRecorder: AudioRecorderProtocol, SystemAudioSilenceRep
 
         // 6. 流识别 + 重采样器。
         let plan: StreamPlan
-        let converter: AVAudioConverter
-        let monoFormat: AVAudioFormat
-        let targetFormat: AVAudioFormat
+        let resampling: Resampling
         do {
             plan = try Self.buildStreamPlan(aggregate: aggregate, tap: tap, outputDevice: outputDevice)
-            guard let mono = AVAudioFormat(commonFormat: .pcmFormatFloat32,
-                                           sampleRate: plan.sampleRate,
-                                           channels: 1,
-                                           interleaved: false),
-                  let target = AVAudioFormat(commonFormat: .pcmFormatFloat32,
-                                             sampleRate: targetSampleRate,
-                                             channels: 1,
-                                             interleaved: false),
-                  let conv = AVAudioConverter(from: mono, to: target) else {
+            guard let made = Resampling(sourceRate: plan.sampleRate, targetRate: targetSampleRate) else {
                 throw SystemAudioRecorderError.converterCreationFailed
             }
-            monoFormat = mono
-            targetFormat = target
-            converter = conv
+            resampling = made
         } catch {
             Self.destroyAggregate(aggregate)
             Self.destroyTap(tap)
@@ -191,11 +250,7 @@ final class SystemAudioTapRecorder: AudioRecorderProtocol, SystemAudioSilenceRep
         var procID: AudioDeviceIOProcID?
         let procStatus = AudioDeviceCreateIOProcIDWithBlock(&procID, aggregate, ioQueue) {
             [weak self] _, inputData, _, _, _ in
-            self?.handleInput(inputData,
-                              plan: plan,
-                              converter: converter,
-                              monoFormat: monoFormat,
-                              targetFormat: targetFormat)
+            self?.handleInput(inputData, plan: plan, resampling: resampling)
         }
         guard procStatus == noErr, let procID else {
             NSLog("[VowKy][SysAudio] AudioDeviceCreateIOProcIDWithBlock failed: \(Self.fourCC(procStatus))")
@@ -213,7 +268,19 @@ final class SystemAudioTapRecorder: AudioRecorderProtocol, SystemAudioSilenceRep
             throw SystemAudioRecorderError.deviceStartFailed(startStatus)
         }
 
-        // 8. 会话状态清零。
+        // 8. 采样率变了就换重采样器。先挂监听再核一次,免得启动这一下里变了没人知道。
+        let onRateChange: AudioObjectPropertyListenerBlock = { _, _ in
+            let (status, format) = Self.tapStreamFormat(of: tap)
+            guard status == noErr, resampling.switchSource(to: format.mSampleRate) else { return }
+            CrashLogger.log("[SysAudio] source rate changed mid-session → \(format.mSampleRate)")
+        }
+        for (object, var rateAddress) in Self.rateProperties(tap: tap, aggregate: aggregate) {
+            AudioObjectAddPropertyListenerBlock(object, &rateAddress, ioQueue, onRateChange)
+        }
+        ioQueue.async { withUnsafePointer(to: Self.address(kAudioTapPropertyFormat)) { onRateChange(1, $0) } }
+        rateListener = onRateChange
+
+        // 9. 会话状态清零。
         tapID = tap
         aggregateID = aggregate
         ioProcID = procID
@@ -265,6 +332,12 @@ final class SystemAudioTapRecorder: AudioRecorderProtocol, SystemAudioSilenceRep
 
     /// 严格逆序销毁,每步失败仅记日志继续;各 ID 判 unknown,可重复调用。
     private func teardown() {
+        if let listener = rateListener {
+            for (object, var rateAddress) in Self.rateProperties(tap: tapID, aggregate: aggregateID) where object != Self.unknownObject {
+                AudioObjectRemovePropertyListenerBlock(object, &rateAddress, ioQueue, listener)
+            }
+            rateListener = nil
+        }
         if aggregateID != Self.unknownObject, let procID = ioProcID {
             let stopStatus = AudioDeviceStop(aggregateID, procID)
             if stopStatus != noErr {
@@ -292,9 +365,7 @@ final class SystemAudioTapRecorder: AudioRecorderProtocol, SystemAudioSilenceRep
     private func handleInput(
         _ bufferList: UnsafePointer<AudioBufferList>,
         plan: StreamPlan,
-        converter: AVAudioConverter,
-        monoFormat: AVAudioFormat,
-        targetFormat: AVAudioFormat
+        resampling: Resampling
     ) {
         // 暂停期间在下混/重采样之前直接丢弃,回调近零开销(链路保活)
         if isPaused { return }
@@ -345,7 +416,7 @@ final class SystemAudioTapRecorder: AudioRecorderProtocol, SystemAudioSilenceRep
         }
 
         guard let mono = monoChunk, !mono.isEmpty else { return }
-        guard let samples = resample(mono, converter: converter, monoFormat: monoFormat, targetFormat: targetFormat),
+        guard let samples = resampling.convert(mono),
               !samples.isEmpty else { return }
 
         processingQueue.async { [weak self] in
@@ -361,48 +432,6 @@ final class SystemAudioTapRecorder: AudioRecorderProtocol, SystemAudioSilenceRep
             self.onSamplesCaptured?(samples)
             self.updateSilenceState(with: samples)
         }
-    }
-
-    private func resample(
-        _ mono: [Float],
-        converter: AVAudioConverter,
-        monoFormat: AVAudioFormat,
-        targetFormat: AVAudioFormat
-    ) -> [Float]? {
-        guard let inputBuffer = AVAudioPCMBuffer(pcmFormat: monoFormat,
-                                                 frameCapacity: AVAudioFrameCount(mono.count)),
-              let inputData = inputBuffer.floatChannelData else { return nil }
-        inputBuffer.frameLength = AVAudioFrameCount(mono.count)
-        mono.withUnsafeBufferPointer { source in
-            if let base = source.baseAddress {
-                inputData[0].update(from: base, count: mono.count)
-            }
-        }
-
-        // 容量必须向上取整再留 2 帧余量:48k→16k 每周期理论产出 170.67 帧,向下取整会把零头
-        // 永久留在转换器内部(每秒欠约 4ms),长会话累积到超出混音 FIFO 的 2s 容限、打穿两路对齐。
-        // 多给的余量让上一周期的残帧在下一周期被一并吐出,平均产出率与理论值持平。
-        let ratio = targetSampleRate / monoFormat.sampleRate
-        let capacity = AVAudioFrameCount(ceil(Double(mono.count) * ratio)) + 2
-        guard let outputBuffer = AVAudioPCMBuffer(pcmFormat: targetFormat, frameCapacity: capacity) else { return nil }
-
-        var error: NSError?
-        var hasProvided = false
-        converter.convert(to: outputBuffer, error: &error) { _, outStatus in
-            if hasProvided {
-                outStatus.pointee = .noDataNow
-                return nil
-            }
-            hasProvided = true
-            outStatus.pointee = .haveData
-            return inputBuffer
-        }
-        if let error {
-            NSLog("[VowKy][SysAudio] Converter error: \(error)")
-            return nil
-        }
-        guard let outputData = outputBuffer.floatChannelData else { return nil }
-        return Array(UnsafeBufferPointer(start: outputData[0], count: Int(outputBuffer.frameLength)))
     }
 
     /// 只在 processingQueue 上调用。
@@ -548,6 +577,11 @@ final class SystemAudioTapRecorder: AudioRecorderProtocol, SystemAudioSilenceRep
         scope: AudioObjectPropertyScope = kAudioObjectPropertyScopeGlobal
     ) -> AudioObjectPropertyAddress {
         AudioObjectPropertyAddress(mSelector: selector, mScope: scope, mElement: kAudioObjectPropertyElementMain)
+    }
+
+    /// 输出设备换采样率时,这两处至少有一处会报。
+    private static func rateProperties(tap: AudioObjectID, aggregate: AudioObjectID) -> [(AudioObjectID, AudioObjectPropertyAddress)] {
+        [(tap, address(kAudioTapPropertyFormat)), (aggregate, address(kAudioDevicePropertyNominalSampleRate))]
     }
 
     private static func processObjectID(for pid: pid_t) -> AudioObjectID? {

@@ -65,11 +65,22 @@ enum SystemAudioMixer {
 final class StreamFIFOMixer {
 
     private var fifos: [[Float]]
+    /// 这一路还没来过,或者断过(曾经按停摆放行过另一路)。下一次来样本时要先对齐,见 `alignBeforePush`。
+    private var needsAlign: [Bool]
     private let maxDepth: Int
 
     init(streamCount: Int, maxDepth: Int = 32_000) {
         self.fifos = Array(repeating: [], count: max(streamCount, 1))
+        self.needsAlign = Array(repeating: true, count: max(streamCount, 1))
         self.maxDepth = maxDepth
+    }
+
+    /// 一路头一次来样本、或断过又接上时,在 push 之前调:另一路这时已经攒了一截,先放出去,只留和这一批等长的尾巴,
+    /// 让两路的「现在」对在一起。不对齐的话先起的那路会一直领先(差多少就错开多少)。放出去的照常进录音,一个样本不丢。
+    func alignBeforePush(streamIndex: Int, incoming: Int) -> [Float] {
+        guard fifos.indices.contains(streamIndex), incoming > 0, needsAlign[streamIndex] else { return [] }
+        needsAlign[streamIndex] = false
+        return take((fifos.map(\.count).max() ?? 0) - incoming)
     }
 
     func push(streamIndex: Int, samples: [Float]) {
@@ -88,8 +99,9 @@ final class StreamFIFOMixer {
             NSLog("[VowKy][Mixer] FIFO depth \(deepest) exceeded hard limit \(10 * maxDepth) — force draining (streams badly out of sync)")
             return take(deepest)
         }
-        let count = (common == 0 && deepest > maxDepth) ? deepest : common
-        return take(count)
+        guard common == 0, deepest > maxDepth else { return take(common) }
+        for index in fifos.indices where fifos[index].isEmpty { needsAlign[index] = true }
+        return take(deepest)
     }
 
     /// stop 时清尾:剩余样本全部混出,短的流按静音补齐。

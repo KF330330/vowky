@@ -505,7 +505,9 @@ final class AudioRecorder: AudioRecorderProtocol, MicCaptureStatsProviding, MicD
 
         // Step 2: 走 converter 做单声道→16kHz 单声道重采样
         let ratio = targetSampleRate / buffer.format.sampleRate
-        let outputFrameCount = UInt32(Double(frameLength) * ratio)
+        // 向上取整再留 2 帧，和系统声音那路一样：48k 每块 512 帧本该出 170.67 个样本，向下取整每秒少约 62 个，
+        // 混合录音里两路就越录越偏（约每 8.5 分钟差满 2 秒）。多给的余量让残帧在下一块一并吐出。
+        let outputFrameCount = UInt32(ceil(Double(frameLength) * ratio)) + 2
         guard let outputBuffer = AVAudioPCMBuffer(
             pcmFormat: targetFormat,
             frameCapacity: outputFrameCount
@@ -566,7 +568,8 @@ final class AudioRecorder: AudioRecorderProtocol, MicCaptureStatsProviding, MicD
     // MARK: - 换进程接着录
 
     /// processingQueue 上调用。本场出过声后又连续全零 → 不上报，改为把采集挪到新的辅助进程；返回是否接手了这次全零。
-    private func moveCaptureToHelperIfPossible(after event: MicDigitalZeroEvent) -> Bool {
+    /// `sourceStopped`：旧来源已经断流（不是送全零）。那样换不成就再没有样本、全零检测也看不到，要把这次事件补报出去。
+    private func moveCaptureToHelperIfPossible(after event: MicDigitalZeroEvent, sourceStopped: Bool = false) -> Bool {
         guard case .detected(let neverHadSignal) = event, !neverHadSignal,
               helperBackendFactory != nil, helperSwapArmed, !helperSwapInFlight,
               let targetFmt = sessionTargetFormat else { return false }
@@ -582,14 +585,15 @@ final class AudioRecorder: AudioRecorderProtocol, MicCaptureStatsProviding, MicD
         signalChain?.rearmZeroDetection()
         CrashLogger.log("[Audio] mic went digital-zero mid-session — moving capture to a fresh helper process")
         queue.async { [weak self] in
-            self?.swapToHelper(replacing: current, targetFormat: targetFmt)
+            self?.swapToHelper(replacing: current, targetFormat: targetFmt, reportOnFailure: sourceStopped ? event : nil)
         }
         return true
     }
 
     /// 控制队列上调用：先把辅助进程起好，再原子地换成活动后端，最后收掉旧后端。
     /// 期间本场可能已经 stop 了——那就把刚起的辅助进程收掉，绝不留一个占着麦克风的进程。
-    private func swapToHelper(replacing old: MicCaptureBackend, targetFormat targetFmt: AVAudioFormat) {
+    private func swapToHelper(replacing old: MicCaptureBackend, targetFormat targetFmt: AVAudioFormat,
+                              reportOnFailure: MicDigitalZeroEvent?) {
         guard let factory = helperBackendFactory else { return }
         lock.lock()
         let stillCurrent = backend === old
@@ -611,7 +615,15 @@ final class AudioRecorder: AudioRecorderProtocol, MicCaptureStatsProviding, MicD
             })
         } catch {
             CrashLogger.log("[Audio] helper swap failed: \(error.localizedDescription) — staying in-process")
-            processingQueue.async { self.helperSwapInFlight = false }
+            processingQueue.async {
+                self.helperSwapInFlight = false
+                guard let reportOnFailure else { return }
+                // 起辅助进程要几秒，这期间可能已经停了又开了新一场：上一场的事件不能落到新一场头上
+                self.lock.lock()
+                let sameSession = self.backend === old
+                self.lock.unlock()
+                if sameSession { self.onMicDigitalZeroChange?(reportOnFailure) }
+            }
             return
         }
 
@@ -658,7 +670,7 @@ final class AudioRecorder: AudioRecorderProtocol, MicCaptureStatsProviding, MicD
                 guard self.isCurrentGeneration(gen), let chain = self.signalChain else { return }
                 let event = MicDigitalZeroEvent.detected(neverHadSignal: !chain.hasSeenNonZero)
                 CrashLogger.log("[Audio] capture backend stopped unexpectedly gen=\(gen)")
-                if !self.moveCaptureToHelperIfPossible(after: event) {
+                if !self.moveCaptureToHelperIfPossible(after: event, sourceStopped: true) {
                     self.onMicDigitalZeroChange?(event)
                 }
             }

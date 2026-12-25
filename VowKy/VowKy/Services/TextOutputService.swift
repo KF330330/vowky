@@ -87,7 +87,7 @@ final class TextOutputService {
         if recognizeRemoteView, RemoteInsert.isViewer(frontApp?.bundleIdentifier) {
             CrashLogger.log(RemoteInsert.gateLogLine(bundleId: bundleId, focus: focus, strategy: "\(strategy)"))
         }
-        print("[VowKy][TextOutput] insertText() called with: \(text), copyToClipboard: \(copyToClipboard)")
+        print("[VowKy][TextOutput] insertText() called with \(text.count) chars, copyToClipboard: \(copyToClipboard)")
         if strategy == .remote {
             guard !hosts.isEmpty else {
                 CrashLogger.log("[TextOutput] remote view in front, no remote host here: not typed")

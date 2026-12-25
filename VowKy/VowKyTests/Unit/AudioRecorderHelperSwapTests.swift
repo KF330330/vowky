@@ -320,6 +320,28 @@ final class AudioRecorderHelperSwapTests: XCTestCase {
         XCTAssertEqual(helperLog.made[1].stopCount, 1)
     }
 
+    /// 辅助进程断了、换新的又起不来：再也不会有样本，全零检测看不到，必须报出来，不能静悄悄地录不到。
+    func test07b_helperCrash_replacementFails_isReported() throws {
+        let route = MicCaptureRoute()
+        route.setPrefersHelper(true)
+        let helperLog = BackendLog(), events = EventLog()
+        let recorder = makeRecorder(
+            route: route,
+            inProcess: { ScriptedStreamBackend(name: "in", signalSeconds: 0) },
+            helper: { helperLog.add(ScriptedStreamBackend(name: "helper", signalSeconds: .infinity, failStart: !helperLog.made.isEmpty)) }
+        )
+        let collector = StreamCollector(minZeroRun: 1)
+        recorder.onSamplesCaptured = { collector.record($0) }
+        recorder.onMicDigitalZeroChange = { events.add($0) }
+
+        try recorder.startRecording()
+        XCTAssertTrue(waitUntil(3) { collector.count >= 16_000 })
+        helperLog.made[0].crash()
+        XCTAssertTrue(waitUntil(5) { !events.events.isEmpty })
+        _ = recorder.stopRecording()
+        XCTAssertEqual(events.events, [.detected(neverHadSignal: false)])
+    }
+
     // MARK: - #08 判坏后辅助进程起不来：退回进程内，且以后不再优先用它
 
     func test08_helperPrimaryFailsToStart_fallsBackToInProcess() throws {

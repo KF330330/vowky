@@ -338,7 +338,7 @@
 "recording.audioSource.help" = "选择录音来源：线上会议请选「麦克风＋系统声音」，麦克风收自己的声音，系统声音收对方的声音；建议戴耳机效果最佳，外放亦可用";
 "recording.error.systemAudioPermissionDenied" = "无法录制系统声音：请在「系统设置 → 隐私与安全性 → 屏幕与系统录音」中允许 VowKy，然后重新开始录音";
 "recording.error.systemAudioTapFailed" = "系统声音采集初始化失败（错误码 %lld）。若系统曾询问录音权限且被拒绝，请到「系统设置 → 隐私与安全性 → 屏幕与系统录音」允许 VowKy 后重新开始；也可改用「麦克风」来源";
-"recording.systemAudio.silenceWarning" = "未检测到系统声音：可能未授权或当前没有音频在播放。若从未授权，请到「系统设置 → 隐私与安全性 → 屏幕与系统录音」允许 VowKy";
+"recording.systemAudio.silenceWarning" = "未检测到系统声音：可能未授权或当前没有音频在播放。若从未授权，请到「系统设置 → 隐私与安全性 → 屏幕与系统录音」允许 VowKy，然后停下重新录音";
 "recording.micZero.autoRelaunching" = "麦克风没有数据，VowKy 正在自动修复，重启后将重新开始录音…";
 "recording.micZero.midSessionWarning" = "麦克风突然没有数据了（全为 0），之后的内容录不上";
 "recording.micZero.repairButton" = "修复并重新开始录音";

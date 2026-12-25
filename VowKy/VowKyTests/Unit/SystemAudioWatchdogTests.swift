@@ -28,9 +28,9 @@ final class SystemAudioWatchdogTests: XCTestCase {
         func resumeRecording() { isPaused = false }
     }
 
-    private func elapsed(_ body: () throws -> Void) rethrows -> TimeInterval {
+    private func elapsed(_ body: () -> Void) -> TimeInterval {
         let t = Date()
-        try body()
+        body()
         return Date().timeIntervalSince(t)
     }
 
@@ -38,6 +38,10 @@ final class SystemAudioWatchdogTests: XCTestCase {
         XCTAssertThrowsError(try body(), line: line) {
             guard case SystemAudioRecorderError.timedOut = $0 else { return XCTFail("\($0)", line: line) }
         }
+    }
+
+    private func assertStartTimesOut(_ dog: SystemAudioWatchdog, line: UInt = #line) {
+        assertTimedOut(try dog.startRecording(), line: line)
     }
 
     func testNormal_passesEverythingThrough() throws {
@@ -73,7 +77,7 @@ final class SystemAudioWatchdogTests: XCTestCase {
         var got = 0
         dog.onSamplesCaptured = { _ in got += 1 }
 
-        let t = elapsed { assertTimedOut(try dog.startRecording()) }
+        let t = elapsed { assertStartTimesOut(dog) }
         XCTAssertGreaterThanOrEqual(t, 0.2)
         if !UnattendedRun.isActive { XCTAssertLessThan(t, 2) }
 

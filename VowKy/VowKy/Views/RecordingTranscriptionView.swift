@@ -54,8 +54,8 @@ final class RecordingTranscriptionWindowController {
         let window = NSWindow(contentViewController: hostingController)
         window.title = L("window.recording.title")
         window.styleMask = [.titled, .closable, .resizable, .miniaturizable]
-        window.setContentSize(NSSize(width: 680, height: 520))
-        window.minSize = NSSize(width: 540, height: 420)
+        window.setContentSize(RecordingTranscriptionView.defaultContentSize)
+        window.contentMinSize = RecordingTranscriptionView.minContentSize
         window.backgroundColor = NSColor(
             red: 247.0 / 255.0,
             green: 250.0 / 255.0,
@@ -126,6 +126,11 @@ private struct RecordingImageDropDelegate: DropDelegate {
 // MARK: - View
 
 struct RecordingTranscriptionView: View {
+    /// 窗口最小内容高要装得下最挤的情形：插了图、两条黄条都亮、英文、窗口最窄。装不下时最先被挤出去的是底下
+    /// 「取消、暂停、完成」那一排。往窗口里加东西先看 RecordingWindowScreenshotTests。
+    static let defaultContentSize = NSSize(width: 680, height: 640)
+    static let minContentSize = NSSize(width: 540, height: 600)
+
     @EnvironmentObject private var loc: LocalizationManager
     @ObservedObject var viewModel: RecordingTranscriptionViewModel
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
@@ -143,7 +148,7 @@ struct RecordingTranscriptionView: View {
                 footer
             }
             .padding(12)
-            .frame(minWidth: 540, minHeight: 420)
+            .frame(minWidth: Self.minContentSize.width)   // 不写最矮：写了会盖住内容真正要的高度，装不下也看不出来
             .background(
                 LinearGradient(
                     colors: [
@@ -784,6 +789,7 @@ struct RecordingTranscriptionView: View {
             if viewModel.systemAudioSilenceWarning {
                 Label(loc.string("recording.systemAudio.silenceWarning"), systemImage: "speaker.slash")
                     .font(.system(size: 11, weight: .medium))
+                    .fixedSize(horizontal: false, vertical: true)   // 占够行数：后半句是该怎么办，不能截掉
                     .foregroundColor(TranscriptionTheme.warning)
                     .padding(.horizontal, 10)
                     .padding(.vertical, 6)
@@ -806,6 +812,7 @@ struct RecordingTranscriptionView: View {
                         systemImage: "mic.slash"
                     )
                     .font(.system(size: 11, weight: .medium))
+                    .fixedSize(horizontal: false, vertical: true)
                     .foregroundColor(TranscriptionTheme.warning)
                     .frame(maxWidth: .infinity, alignment: .leading)
 
@@ -864,22 +871,10 @@ struct RecordingTranscriptionView: View {
                             .padding(.vertical, 13)
                     }
 
-                    TextEditor(text: Binding(
-                        get: { viewModel.transcriptText },
-                        set: { _ in }
-                    ))
-                    .font(.system(size: 14))
-                    .foregroundColor(TranscriptionTheme.textPrimary)
-                    .lineSpacing(4)
-                    .padding(8)
-                    .scrollContentBackground(.hidden)
-                    .background(Color.clear)
-                    // 录音/暂停中禁编辑：可编辑的 NSTextView 会注册文件拖放类型并截获图片拖放，
-                    // 禁编辑后注册清零、拖放落回窗口 .onDrop。本编辑器 setter 为空本就只读展示，完成后恢复可选中复制。
-                    .disabled(viewModel.canInsertImages)
+                    LiveTranscriptTextView(text: viewModel.transcriptText, followsTail: viewModel.isActivelyRecording)
                 }
             }
-            .frame(minHeight: 128, maxHeight: .infinity)
+            .frame(minHeight: 48, maxHeight: .infinity)   // 挤的时候让正文先缩，按钮和提示不能少
             .clipShape(RoundedRectangle(cornerRadius: 10))
 
             if !viewModel.insertedImages.isEmpty || viewModel.pendingImageInsertions > 0 {

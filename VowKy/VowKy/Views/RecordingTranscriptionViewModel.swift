@@ -94,6 +94,8 @@ final class RecordingTranscriptionViewModel: ObservableObject {
     /// 在途的图片批次数（复制 + 缩略图在后台），视图据此显示小进度指示。
     /// 只属于当前会话：insertImages 加一、同会话任务回落；start()/cancel()/fail() 清零。
     @Published private(set) var pendingImageInsertions = 0
+    /// 在途的图片张数（上面那个是批数）。
+    private var pendingImageFiles = 0
     /// 图片复制/缩略图串行链：后台执行，按插入顺序串行（序号与阶段 1 一致）；complete 前必须排空
     private var imageWorkChain: Task<Void, Never>?
     /// 完成后后台把图片内嵌进 .md（两段写盘第二段）进行中：视图图片行显示小转圈。
@@ -539,6 +541,7 @@ final class RecordingTranscriptionViewModel: ObservableObject {
         resumeSeamSeconds = 0
         imageSequence = 0
         pendingImageInsertions = 0
+        pendingImageFiles = 0
         // imageWorkChain 刻意不清空：旧会话（已取消/失败）的在途图片任务留在链上，按会话失效自清理，
         // 新会话在 startupTask 里先等链尾排空再 prepareOutput（见下）。
         // 终稿引擎快照：按 start 瞬间的设置裁决本次录音（与文件转录任务启动快照口径一致）
@@ -552,7 +555,7 @@ final class RecordingTranscriptionViewModel: ObservableObject {
             // 链不清空、跨会话串下去，任意一代新会话（含「等待中又被取消再重开」）都先等链尾排空，再 prepareOutput；
             // 此刻 activeOperationID 已是新 id、activePreparedOutput 为 nil，旧任务走「会话失效」分支删掉自己的文件。
             // 排空期间本会话被取消 → startRecordingPipeline 入口的 isActive 守卫直接返回。
-            await self.awaitPendingImageWork()
+            await self.awaitPendingImageWork(limit: self.imageWorkLimit)
             await self.startRecordingPipeline(operationID: operationID)
         }
     }
@@ -608,6 +611,7 @@ final class RecordingTranscriptionViewModel: ObservableObject {
         imageThumbnails = [:]
         // 在途批次由串行链按 isActive 失效自行清理；不清 imageWorkChain，awaitPendingImageWork 仍能等到收尾
         pendingImageInsertions = 0
+        pendingImageFiles = 0
         activePreparedOutput = nil
         preparedBaseName = nil
 
@@ -723,6 +727,7 @@ final class RecordingTranscriptionViewModel: ObservableObject {
         let display = displaySeconds ?? effectiveRecordingSeconds
         let store = imageAssetStore
         pendingImageInsertions += 1
+        pendingImageFiles += urls.count
         let previous = imageWorkChain
         imageWorkChain = Task { [weak self] in                       // 继承 MainActor；await 期间主线程不被占用
             await previous?.value
@@ -756,6 +761,7 @@ final class RecordingTranscriptionViewModel: ObservableObject {
                 return
             }
             self.pendingImageInsertions = max(0, self.pendingImageInsertions - 1)   // 只有所属会话仍活跃才回落
+            self.pendingImageFiles = max(0, self.pendingImageFiles - urls.count)
             self.imageSequence += outcome.anchors.count
             self.insertedImages += outcome.anchors
             self.imageThumbnails.merge(outcome.thumbnails) { _, new in new }
@@ -788,6 +794,28 @@ final class RecordingTranscriptionViewModel: ObservableObject {
         while let chain = imageWorkChain {
             await chain.value
             if imageWorkChain == chain { return }
+        }
+    }
+
+    /// 图片最多等多久。源文件在断开的网络盘、没下载的云盘上时，复制可能一直不返回，不能让文稿跟着写不出来。
+    var imageWorkLimit: TimeInterval = 30
+
+    /// 同上，但最多等 `limit` 秒。等不到就放弃那几张：文稿照写，提示几张没插成；迟到的复制按「会话失效」自己删掉文件。
+    func awaitPendingImageWork(limit: TimeInterval) async {
+        guard let chain = imageWorkChain else { return }
+        let deadline = Date().addingTimeInterval(limit)
+        var drained = false
+        Task { await self.awaitPendingImageWork(); drained = true }   // 都在主线程上读写
+        while !drained, !Task.isCancelled {
+            guard Date() < deadline else {
+                CrashLogger.log("[Recording] image copy still running after \(limit)s — finishing without \(pendingImageFiles) image(s)")
+                if pendingImageFiles > 0 { imageNote = L("recording.note.imageCopyFailed", pendingImageFiles) }
+                if imageWorkChain == chain { imageWorkChain = nil }   // 之后的图片不再排在它后面
+                pendingImageInsertions = 0   // 不等了，界面上的转圈也停；迟到的那批走「会话失效」，不会再来减
+                pendingImageFiles = 0
+                return
+            }
+            try? await Task.sleep(nanoseconds: 20_000_000)
         }
     }
 
@@ -1345,7 +1373,7 @@ final class RecordingTranscriptionViewModel: ObservableObject {
                         )
                     }
                     // 后台图片复制排空后再合成 .md / 改名搬 .assets（保证含全部已选图片、搬目录时无在途写入）
-                    await self?.awaitPendingImageWork()
+                    await self?.awaitPendingImageWork(limit: self?.imageWorkLimit ?? 0)
                     await self?.complete(
                         result: result,
                         diarized: diarized,
@@ -1662,6 +1690,7 @@ final class RecordingTranscriptionViewModel: ObservableObject {
         statusMessage = nil
         // 在途批次由串行链按 isActive 失效自行清理（按孤儿删除）；不清 imageWorkChain
         pendingImageInsertions = 0
+        pendingImageFiles = 0
         AnalyticsService.shared.track("rec_transcribe_fail")
         clearActiveOperation(operationID: operationID)
     }

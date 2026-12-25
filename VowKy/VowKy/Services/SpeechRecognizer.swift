@@ -85,7 +85,7 @@ final class LocalSpeechRecognizer: SpeechRecognizerProtocol {
             return nil
         }
         let text = result.text
-        NSLog("[VowKy][SpeechRecognizer] Raw recognition result: '\(text)'")
+        NSLog("[VowKy][SpeechRecognizer] recognized \(text.count) chars")   // 只记字数：NSLog 会进系统日志，不能带用户说的话
         return text.isEmpty ? nil : text
     }
 
