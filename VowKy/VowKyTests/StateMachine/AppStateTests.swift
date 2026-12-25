@@ -81,7 +81,9 @@ final class AppStateTests: XCTestCase {
 
     /// 切完只剩一丁点尾巴：并进前一块，不单独拿去认（太短的声音会认出凭空的字）。
     func testLongDictation_tinyTailJoinsPreviousChunk() async throws {
-        mockRecorder.samplesResult = Array(repeating: 0.1, count: 54 * 16_000 + 4_800)
+        var samples = [Float](repeating: 0.1, count: 54 * 16_000 + 4_800)
+        for second in [27, 54] { for i in (second * 16_000)..<(second * 16_000 + 4_800) { samples[i] = 0.001 } }   // 只有这两处安静
+        mockRecorder.samplesResult = samples
         appState.handleHotkeyToggle()
         appState.handleHotkeyToggle()
         try await waitForIdle()
