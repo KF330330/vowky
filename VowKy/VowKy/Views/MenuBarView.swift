@@ -172,10 +172,10 @@ struct MenuBarView: View {
         case .loading:
             return loc.string("menu.status.loadingModel")
         case .idle:
-            if let hm = appState.hotkeyManager, !hm.isRunning {
+            if appState.hotkeyNeedsAccess {
                 return loc.string("menu.status.needAccessibility")
             }
-            return loc.string("menu.status.ready")
+            return loc.string("menu.status.ready", HotkeyConfig.current.displayName)
         case .recording:
             return loc.string("menu.status.recording")
         case .recognizing:

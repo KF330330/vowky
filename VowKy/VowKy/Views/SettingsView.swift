@@ -190,7 +190,7 @@ final class HotkeyRecorder: ObservableObject {
 
 struct SettingsView: View {
     @EnvironmentObject private var loc: LocalizationManager
-    @State private var isAccessibilityGranted = AXIsProcessTrusted()
+    @State private var accessibility = AccessibilityPermission.status
     @State private var launchAtLogin = LaunchAtLogin.isEnabled
     @State private var isHoldMode = HotkeyConfig.current.isHoldMode
     @StateObject private var hotkeyRecorder = HotkeyRecorder()
@@ -324,20 +324,25 @@ struct SettingsView: View {
                 HStack {
                     Text(loc.string("settings.permission.accessibility"))
                     Spacer()
-                    if isAccessibilityGranted {
+                    if accessibility == .granted {
                         Text(loc.string("settings.permission.granted"))
                             .foregroundColor(.green)
                     } else {
-                        Text(loc.string("settings.permission.denied"))
+                        Text(loc.string(accessibility == .chosenAppsOnly ? "settings.permission.limited" : "settings.permission.denied"))
                             .foregroundColor(.red)
                         Button(loc.string("settings.permission.openSettings")) {
-                            let options = [kAXTrustedCheckOptionPrompt.takeUnretainedValue() as String: true] as CFDictionary
-                            AXIsProcessTrustedWithOptions(options)
+                            AccessibilityPermission.request()
                             startPermissionRefresh()
                         }
                         .buttonStyle(.bordered)
                         .controlSize(.small)
                     }
+                }
+                if accessibility != .granted, AccessibilityPermission.usesOverridePane {
+                    Text(loc.string(accessibility == .chosenAppsOnly ? "permission.limitedHint" : "settings.permission.overrideHint"))
+                        .font(.caption)
+                        .foregroundColor(.secondary)
+                        .fixedSize(horizontal: false, vertical: true)
                 }
 
                 HStack {
@@ -551,7 +556,7 @@ struct SettingsView: View {
         .formStyle(.grouped)
         .frame(width: 420, height: 720)
         .onAppear {
-            isAccessibilityGranted = AXIsProcessTrusted()
+            accessibility = AccessibilityPermission.status
             launchAtLogin = LaunchAtLogin.isEnabled
             hotkeyRecorder.refreshDisplay()
             isHoldMode = HotkeyConfig.current.isHoldMode
@@ -588,9 +593,8 @@ struct SettingsView: View {
         stopPermissionRefresh()
         permissionRefreshTimer = Timer.scheduledTimer(withTimeInterval: 1.5, repeats: true) { _ in
             DispatchQueue.main.async {
-                let granted = AXIsProcessTrusted()
-                if granted {
-                    isAccessibilityGranted = true
+                accessibility = AccessibilityPermission.status
+                if accessibility == .granted {
                     stopPermissionRefresh()
                 }
             }

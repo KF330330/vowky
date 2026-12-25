@@ -49,8 +49,8 @@ DEV_IDENTITY="${DEV_IDENTITY:-Apple Development}"
 # ============================================================
 # Sparkle 增量更新工具
 # ============================================================
-# BinaryDelta 来自 Sparkle 官方分发包,版本锁定与 app 内框架一致(2.8.1),
-# 消除 delta format 版本变量。存放在独立目录,绝不放 ~/Library/Developer/Sparkle/bin
+# BinaryDelta 来自 Sparkle 官方分发包,锁在 2.8.1:增量包由用户手里旧版 app 内的框架来打(1.6.3 是 2.8.1),
+# 工具不能比它新,免得生成旧框架认不得的格式。app 内框架 1.7.0 起是 2.10.1,认得旧格式。存放在独立目录,绝不放 ~/Library/Developer/Sparkle/bin
 # ——避免连带引入 generate_appcast 被任何探测逻辑捡到、覆盖手写双语 appcast。
 SPARKLE_TOOLS_DIR="${SPARKLE_TOOLS_DIR:-${HOME}/Library/Developer/VowKy/sparkle-tools-2.8.1}"
 BINARY_DELTA_BIN="${SPARKLE_TOOLS_DIR}/bin/BinaryDelta"

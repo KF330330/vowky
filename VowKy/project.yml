@@ -66,12 +66,13 @@ targets:
       - sdk: AVFoundation.framework
       - sdk: CoreAudio.framework
       - sdk: libsqlite3.tbd
-      # 自动更新组件 Sparkle 2.8.1：官方预编译包直接放在仓库里（和 sherpa-onnx 同样放法），不再每次构建联网取。
+      # 自动更新组件 Sparkle 2.10.1：官方预编译包直接放在仓库里（和 sherpa-onnx 同样放法），不再每次构建联网取。
       # 原先按「2.8.0 及以上」取、没锁版本，干净构建会悄悄换成更新的版本；断网的环境也构建不了。
-      # 来源：github.com/sparkle-project/Sparkle 2.8.1 发布页的 Sparkle-for-Swift-Package-Manager.zip，
-      # sha256 995f913935fe903d50b3be5344fc52a638f56b39ef7984bf7a44244786d28638（即该版本 Package.swift 里的 checksum）。
-      # 升级：换掉 Libraries/Sparkle.xcframework 整个目录并更新这里的版本与校验值；deploy/config.sh 里
-      # BinaryDelta 工具的版本（SPARKLE_TOOLS_DIR）要跟着一起换。
+      # 来源：github.com/sparkle-project/Sparkle 2.10.1 发布页的 Sparkle-for-Swift-Package-Manager.zip，
+      # sha256 4c2e48a3e50ebcc2c88a58a4c7264a1a99c3c31857ce754357afb9cdb323022a（与 GitHub 发布页给的一致）。
+      # 不能低于 2.9.3：我们的编号以 .app 结尾，更老的版本在新系统上头一次更新会被当成改别的软件拦下，报「更新错误」（上游 #2882）。
+      # 升级：换掉 Libraries/Sparkle.xcframework 整个目录并更新这里的版本与校验值。deploy/config.sh 里的 BinaryDelta 不必跟着换：
+      # 增量包由用户手里旧版的组件来打，工具要照顾的是旧版（1.6.3 里是 2.8.1）。
       - framework: Libraries/Sparkle.xcframework
         embed: true
 

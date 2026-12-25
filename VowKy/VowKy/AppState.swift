@@ -463,8 +463,9 @@ final class AppState: ObservableObject {
         let started = hotkeyMgr.start()
         self.hotkeyManager = hotkeyMgr
 
-        if !started {
-            CrashLogger.log("[AppState] startHotkey() failed, starting permission polling")
+        hotkeyAwaitsFullAccess = started && permissionChecker.isLimitedToChosenApps()
+        if !started || hotkeyAwaitsFullAccess {
+            CrashLogger.log("[AppState] startHotkey() \(started ? "limited to chosen apps" : "failed"), starting permission polling")
             startPermissionPolling()
         }
         CrashLogger.log("[AppState] startHotkey() complete, hotkey active: \(started)")
@@ -473,6 +474,13 @@ final class AppState: ObservableObject {
 
     // MARK: - Permission Polling
 
+    /// 监听是在「只给了部分 App」时建的：建得成，但收不到按键。等授权给全了要重建一次。
+    private var hotkeyAwaitsFullAccess = false
+    /// 菜单里该不该提醒去授权。真收到过按键就不提醒，免得新查法对老授权报错了，把好好的用户吓一跳。
+    var hotkeyNeedsAccess: Bool {
+        guard let hotkeyManager else { return false }
+        return !hotkeyManager.isRunning || (hotkeyAwaitsFullAccess && !hotkeyManager.hasSeenKeyEvent)
+    }
     private var permissionPollTimer: Timer?
     private var permissionPollTicks = 0
 
@@ -493,16 +501,22 @@ final class AppState: ObservableObject {
     }
 
     private func checkAndRetryHotkey() {
-        guard let hotkeyMgr = hotkeyManager, !hotkeyMgr.isRunning else {
+        guard let hotkeyMgr = hotkeyManager, !hotkeyMgr.isRunning || hotkeyAwaitsFullAccess else {
             stopPermissionPolling()
             return
         }
 
         guard permissionChecker.isAccessibilityGranted() else { return }
+        let isLimited = permissionChecker.isLimitedToChosenApps()
+        if hotkeyMgr.isRunning {
+            guard !isLimited else { return }
+            hotkeyMgr.stop()   // 给全了：把收不到按键的那个监听换掉
+        }
 
         // 权限已授予，重试启动快捷键
         let started = hotkeyMgr.start()
-        if started {
+        hotkeyAwaitsFullAccess = started && isLimited
+        if started && !isLimited {
             stopPermissionPolling()
             print("[VowKy][AppState] Permission granted, hotkey now active!")
         }

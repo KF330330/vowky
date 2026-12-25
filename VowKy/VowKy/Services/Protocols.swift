@@ -61,6 +61,12 @@ protocol StreamingSpeechRecognizerProtocol: AnyObject {
 
 protocol PermissionCheckerProtocol {
     func isAccessibilityGranted() -> Bool
+    /// 只给了部分 App（macOS 27.3 起才有）：上面那条照样是 true，但收不到按键。
+    func isLimitedToChosenApps() -> Bool
+}
+
+extension PermissionCheckerProtocol {
+    func isLimitedToChosenApps() -> Bool { false }
 }
 
 protocol AudioBackupProtocol {

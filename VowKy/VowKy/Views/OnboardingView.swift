@@ -44,7 +44,7 @@ final class OnboardingWindowController {
         let window = NSWindow(contentViewController: hostingController)
         window.title = L("window.onboarding.title")
         window.styleMask = [.titled, .closable]
-        window.setContentSize(NSSize(width: 520, height: 420))
+        window.setContentSize(vm.windowSize)
         window.center()
         window.makeKeyAndOrderFront(nil)
         NSApp.activate(ignoringOtherApps: true)
@@ -94,6 +94,10 @@ final class OnboardingWindowController {
 final class OnboardingViewModel: ObservableObject {
     @Published var currentStep: OnboardingStep = .welcome
     @Published var isAccessibilityGranted: Bool = false
+    @Published var isLimitedToChosenApps = false
+    /// macOS 27.3 起授权要自己去加，步骤多几行，窗口也高一些。
+    var usesOverridePane = AccessibilityPermission.usesOverridePane
+    var windowSize: NSSize { NSSize(width: 520, height: usesOverridePane ? 520 : 420) }
     @Published var hotkeyDisplay: String = HotkeyConfig.current.displayName
     @Published var isRecordingHotkey: Bool = false
     @Published var hasConflict: Bool = false
@@ -159,7 +163,9 @@ final class OnboardingViewModel: ObservableObject {
     // MARK: - Permission Check
 
     func refreshPermissionState() {
-        isAccessibilityGranted = AXIsProcessTrusted()
+        let status = AccessibilityPermission.status
+        isAccessibilityGranted = status == .granted
+        isLimitedToChosenApps = status == .chosenAppsOnly
     }
 
     // MARK: - Permission Polling
@@ -171,8 +177,8 @@ final class OnboardingViewModel: ObservableObject {
         permissionTimer = Timer.scheduledTimer(withTimeInterval: 0.5, repeats: true) { [weak self] _ in
             DispatchQueue.main.async {
                 guard let self else { return }
-                if AXIsProcessTrusted() {
-                    self.isAccessibilityGranted = true
+                self.refreshPermissionState()
+                if self.isAccessibilityGranted {
                     self.stopPermissionPolling()
                     // 不自动跳转，让用户看到绿色勾后手动点下一步
                 }
@@ -186,8 +192,7 @@ final class OnboardingViewModel: ObservableObject {
     }
 
     func openAccessibilitySettings() {
-        let options = [kAXTrustedCheckOptionPrompt.takeUnretainedValue() as String: true] as CFDictionary
-        AXIsProcessTrustedWithOptions(options)
+        AccessibilityPermission.request()
         startPermissionPolling()
     }
 
@@ -452,7 +457,7 @@ struct OnboardingView: View {
             .padding(.horizontal, 24)
             .padding(.vertical, 16)
         }
-        .frame(width: 520, height: 420)
+        .frame(width: viewModel.windowSize.width, height: viewModel.windowSize.height)
     }
 
     private var isNextDisabled: Bool {
@@ -506,22 +511,23 @@ private struct FeatureRow: View {
 
 // MARK: - Step 2: Permissions
 
-private struct PermissionsStepView: View {
+struct PermissionsStepView: View {
     @EnvironmentObject private var loc: LocalizationManager
     @ObservedObject var viewModel: OnboardingViewModel
 
     var body: some View {
-        VStack(spacing: 20) {
+        VStack(spacing: viewModel.usesOverridePane ? 12 : 20) {
             Image(systemName: "hand.raised.circle")
-                .font(.system(size: 48))
+                .font(.system(size: viewModel.usesOverridePane ? 36 : 48))
                 .foregroundColor(.orange)
 
             Text(loc.string("onboarding.permission.title"))
                 .font(.title2)
                 .bold()
 
-            Text(loc.string("onboarding.permission.description"))
-                .multilineTextAlignment(.center)
+            Text(loc.string(viewModel.usesOverridePane
+                ? "onboarding.permission.descriptionOverride" : "onboarding.permission.description"))
+                .multilineTextAlignment(viewModel.usesOverridePane ? .leading : .center)
                 .foregroundColor(.secondary)
                 .fixedSize(horizontal: false, vertical: true)
 
@@ -543,7 +549,12 @@ private struct PermissionsStepView: View {
                 .controlSize(.large)
                 .padding(.top, 8)
 
-                if viewModel.isPollingPermission {
+                if viewModel.isLimitedToChosenApps {
+                    Text(loc.string("permission.limitedHint"))
+                        .font(.callout)
+                        .foregroundColor(.orange)
+                        .fixedSize(horizontal: false, vertical: true)
+                } else if viewModel.isPollingPermission {
                     HStack(spacing: 8) {
                         ProgressView()
                             .controlSize(.small)

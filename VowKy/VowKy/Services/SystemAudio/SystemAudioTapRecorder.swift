@@ -72,12 +72,12 @@ final class SystemAudioTapRecorder: AudioRecorderProtocol, SystemAudioSilenceRep
     private var rateWatch: RateWatch?
 
     private final class RateWatch {
-        private let tap: AudioObjectID
+        private let aggregate: AudioObjectID
         private let queue: DispatchQueue
         private let resampling: Resampling
 
-        init(tap: AudioObjectID, queue: DispatchQueue, resampling: Resampling) {
-            self.tap = tap
+        init(aggregate: AudioObjectID, queue: DispatchQueue, resampling: Resampling) {
+            self.aggregate = aggregate
             self.queue = queue
             self.resampling = resampling
         }
@@ -85,9 +85,8 @@ final class SystemAudioTapRecorder: AudioRecorderProtocol, SystemAudioSilenceRep
         /// 系统在它自己的线程上叫;换重采样器要到 ioQueue 上做,和收声音排在一起。
         func check() {
             queue.async { [self] in
-                let (status, format) = SystemAudioTapRecorder.tapStreamFormat(of: tap)
-                guard status == noErr, resampling.switchSource(to: format.mSampleRate) else { return }
-                CrashLogger.log("[SysAudio] source rate changed mid-session → \(format.mSampleRate)")
+                guard let rate = SystemAudioTapRecorder.nominalSampleRate(of: aggregate), resampling.switchSource(to: rate) else { return }
+                CrashLogger.log("[SysAudio] source rate changed mid-session → \(rate)")
             }
         }
 
@@ -295,7 +294,7 @@ final class SystemAudioTapRecorder: AudioRecorderProtocol, SystemAudioSilenceRep
         }
 
         // 8. 采样率变了就换重采样器。先挂监听再核一次,免得启动这一下里变了没人知道。
-        let watch = RateWatch(tap: tap, queue: ioQueue, resampling: resampling)
+        let watch = RateWatch(aggregate: aggregate, queue: ioQueue, resampling: resampling)
         for (object, var rateAddress) in Self.rateProperties(tap: tap, aggregate: aggregate) {
             AudioObjectAddPropertyListener(object, &rateAddress, RateWatch.proc, Unmanaged.passUnretained(watch).toOpaque())
         }
@@ -506,7 +505,7 @@ final class SystemAudioTapRecorder: AudioRecorderProtocol, SystemAudioSilenceRep
 
     private struct StreamPlan {
         let layouts: [StreamLayout]
-        /// tap 流的采样率(重采样源)
+        /// 回调送来的样本的采样率(重采样源)
         let sampleRate: Double
 
         var totalBufferCount: Int { layouts.reduce(0) { $0 + $1.bufferCount } }
@@ -591,7 +590,13 @@ final class SystemAudioTapRecorder: AudioRecorderProtocol, SystemAudioSilenceRep
                 isNonInterleaved: (format.mFormatFlags & kAudioFormatFlagIsNonInterleaved) != 0
             )
         }
-        return StreamPlan(layouts: layouts, sampleRate: dataFormat.mSampleRate)
+        // 采样率以聚合设备为准，不信 tap 自报的：回调按聚合设备的采样率送样本。实测（macOS 27.3.1，2026-12-26）输出设备是
+        // 96k 时 tap 和流都仍报 48k，每秒却送来 96000 帧；照 48k 算，声音会慢一倍。
+        let sampleRate = nominalSampleRate(of: aggregate) ?? dataFormat.mSampleRate
+        if sampleRate != dataFormat.mSampleRate {
+            NSLog("[VowKy][SysAudio] aggregate runs at \(sampleRate), tap says \(dataFormat.mSampleRate) — trusting aggregate rate")
+        }
+        return StreamPlan(layouts: layouts, sampleRate: sampleRate)
     }
 
     // MARK: - Core Audio 取属性
@@ -674,6 +679,14 @@ final class SystemAudioTapRecorder: AudioRecorderProtocol, SystemAudioSilenceRep
         var size = UInt32(MemoryLayout<AudioStreamBasicDescription>.size)
         _ = AudioObjectGetPropertyData(stream, &propertyAddress, 0, nil, &size, &format)
         return format
+    }
+
+    private static func nominalSampleRate(of device: AudioObjectID) -> Double? {
+        var propertyAddress = address(kAudioDevicePropertyNominalSampleRate)
+        var rate: Float64 = 0
+        var size = UInt32(MemoryLayout<Float64>.size)
+        let status = AudioObjectGetPropertyData(device, &propertyAddress, 0, nil, &size, &rate)
+        return status == noErr && rate > 0 ? rate : nil
     }
 
     private static func tapStreamFormat(of tap: AudioObjectID) -> (OSStatus, AudioStreamBasicDescription) {

@@ -150,4 +150,8 @@ struct RealPermissionChecker: PermissionCheckerProtocol {
     func isAccessibilityGranted() -> Bool {
         AXIsProcessTrusted()
     }
+
+    func isLimitedToChosenApps() -> Bool {
+        AccessibilityPermission.status == .chosenAppsOnly
+    }
 }

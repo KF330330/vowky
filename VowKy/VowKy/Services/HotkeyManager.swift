@@ -90,8 +90,10 @@ final class HotkeyManager {
     var isHoldRecording: Bool = false
 
     var isRunning: Bool { eventTapPort != nil }
+    /// 这个监听真收到过按键没有。只给了部分 App 的授权时，监听建得成却一直收不到。
+    fileprivate(set) var hasSeenKeyEvent = false
 
-    /// Start listening for the global hotkey (Option+Space).
+    /// Start listening for the global hotkey.
     /// Returns true if tap was created successfully.
     @discardableResult
     func start() -> Bool {
@@ -136,6 +138,7 @@ final class HotkeyManager {
         self.tapHolder = holder
         self.tapContext = context
         self.eventTapPort = tap
+        hasSeenKeyEvent = false
 
         let source = CFMachPortCreateRunLoopSource(kCFAllocatorDefault, tap, 0)
         CFRunLoopAddSource(CFRunLoopGetCurrent(), source, .commonModes)
@@ -208,6 +211,7 @@ private func hotkeyTapCallback(
 
     let config = HotkeyConfig.current
     let manager = Unmanaged<HotkeyManager>.fromOpaque(context.manager).takeUnretainedValue()
+    manager.hasSeenKeyEvent = true
 
     if config.isModifierOnly {
         // ===== 单修饰键模式（短按触发） =====

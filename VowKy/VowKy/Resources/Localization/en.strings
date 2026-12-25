@@ -21,7 +21,7 @@
 "menu.status.transcribingFile" = "Transcribing file…";
 "menu.status.loadingModel" = "Loading model…";
 "menu.status.needAccessibility" = "Accessibility permission required";
-"menu.status.ready" = "Ready (Option+Space)";
+"menu.status.ready" = "Ready (%@)";
 "menu.status.recognizing" = "Recognizing…";
 "menu.status.outputting" = "Outputting…";
 
@@ -45,6 +45,9 @@
 "settings.permission.accessibility" = "Accessibility";
 "settings.permission.granted" = "Granted";
 "settings.permission.denied" = "Not granted";
+"settings.permission.limited" = "Some apps only";
+"settings.permission.overrideHint" = "In “System & App Protection Override”, click “+” and choose VowKy, then click “Override System Protections”, not the blue “Choose Apps”.";
+"permission.limitedHint" = "You picked “Choose Apps”, so VowKy can’t receive the hotkey. Select VowKy in the list, click “-” to remove it, then add it again with “+” and click “Override System Protections”.";
 "settings.permission.openSettings" = "Open Settings";
 "settings.permission.microphone" = "Microphone";
 "settings.permission.systemManaged" = "Managed by system";
@@ -107,6 +110,7 @@
 
 "onboarding.permission.title" = "Grant Accessibility";
 "onboarding.permission.description" = "VowKy needs Accessibility permission to register the global hotkey and type text.\n\nAfter clicking the button below, find VowKy in System Settings and turn on the switch.";
+"onboarding.permission.descriptionOverride" = "VowKy needs your permission in System Settings to use a global hotkey and type into other apps.\n\nThe button below opens “System & App Protection Override”:\n1. Click “+” at the bottom left of the list and choose VowKy\n2. Click “Override System Protections” on the left, not the blue “Choose Apps”\n3. Click OK for every item, then “Allow System & App Protection Override”, and enter your login password";
 "onboarding.permission.granted" = "Accessibility permission granted";
 "onboarding.permission.openSettings" = "Open System Settings";
 "onboarding.permission.waiting" = "Waiting for authorization...";

@@ -21,7 +21,7 @@
 "menu.status.transcribingFile" = "转录文件中...";
 "menu.status.loadingModel" = "加载模型中...";
 "menu.status.needAccessibility" = "需要辅助功能权限";
-"menu.status.ready" = "就绪 (Option+Space)";
+"menu.status.ready" = "就绪（%@）";
 "menu.status.recognizing" = "识别中...";
 "menu.status.outputting" = "输出中...";
 
@@ -45,6 +45,9 @@
 "settings.permission.accessibility" = "辅助功能";
 "settings.permission.granted" = "已授权";
 "settings.permission.denied" = "未授权";
+"settings.permission.limited" = "只给了部分 App";
+"settings.permission.overrideHint" = "在「系统与 App 保护覆盖」里点「+」选 VowKy，再点「覆盖系统保护」，不要点蓝色的「选取 App」。";
+"permission.limitedHint" = "你给的是「选取 App」，VowKy 收不到快捷键。请在列表里选中 VowKy，点「-」删掉，再点「+」重新添加，这次点「覆盖系统保护」。";
 "settings.permission.openSettings" = "前往设置";
 "settings.permission.microphone" = "麦克风";
 "settings.permission.systemManaged" = "由系统管理";
@@ -107,6 +110,7 @@
 
 "onboarding.permission.title" = "授权辅助功能";
 "onboarding.permission.description" = "VowKy 需要辅助功能权限来注册全局快捷键和输入文字。\n\n点击下方按钮后，在系统设置中找到 VowKy 并开启开关。";
+"onboarding.permission.descriptionOverride" = "VowKy 要用全局快捷键、把字打进别的 App，需要你在系统设置里允许。\n\n点下面的按钮，会打开「系统与 App 保护覆盖」：\n1. 点列表左下角的「+」，选 VowKy\n2. 点左边的「覆盖系统保护」，不要点蓝色的「选取 App」\n3. 每条说明都点「好」，再点「允许系统与 App 保护覆盖」，输入登录密码";
 "onboarding.permission.granted" = "辅助功能权限已授予";
 "onboarding.permission.openSettings" = "打开系统设置";
 "onboarding.permission.waiting" = "等待授权中...";

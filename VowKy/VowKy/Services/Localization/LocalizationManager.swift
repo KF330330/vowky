@@ -16,7 +16,8 @@ final class LocalizationManager: ObservableObject {
 
     private var table: [String: String]
 
-    private init() {
+    /// App 里只用 shared；出图用例要两种语言各来一份，所以没写成 private。
+    init() {
         let lang = LanguagePreferenceStore.load()
         self.language = lang
         self.table = LocalizationManager.loadTable(for: lang)
