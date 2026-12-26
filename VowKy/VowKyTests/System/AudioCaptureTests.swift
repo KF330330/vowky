@@ -1,3 +1,4 @@
+import CoreAudio
 import XCTest
 @testable import VowKy
 
@@ -73,7 +74,23 @@ final class AudioCaptureTests: XCTestCase {
 
         // At least some samples should be non-zero (ambient noise)
         let hasNonZero = samples.contains { $0 != 0 }
+        // 虚拟声卡（BlackHole 这类，远程听写时会设成默认麦克风）没人送声音时就是绝对的零，这时判不出好坏
+        if !hasNonZero, !samples.isEmpty, Self.defaultInputIsVirtual() {
+            throw XCTSkip("默认麦克风是虚拟声卡，没有环境噪声可录")
+        }
         XCTAssertTrue(hasNonZero, "Samples should contain non-zero values from ambient noise")
+    }
+
+    private static func defaultInputIsVirtual() -> Bool {
+        func read(_ object: AudioObjectID, _ selector: AudioObjectPropertySelector) -> UInt32? {
+            var address = AudioObjectPropertyAddress(
+                mSelector: selector, mScope: kAudioObjectPropertyScopeGlobal, mElement: kAudioObjectPropertyElementMain)
+            var value: UInt32 = 0
+            var size = UInt32(MemoryLayout<UInt32>.size)
+            return AudioObjectGetPropertyData(object, &address, 0, nil, &size, &value) == noErr ? value : nil
+        }
+        guard let device = read(AudioObjectID(kAudioObjectSystemObject), kAudioHardwarePropertyDefaultInputDevice) else { return false }
+        return read(device, kAudioDevicePropertyTransportType) == kAudioDeviceTransportTypeVirtual
     }
 
     // MARK: - #60: 停止后 engine 状态正确
