@@ -75,11 +75,16 @@ final class OnboardingWindowController {
         viewModel.isStandingAside = isOpen
         window.setContentSize(viewModel.windowSize)
         if isOpen {
-            window.setFrameOrigin(NSPoint(x: visible.minX + 8, y: top - window.frame.height))
+            window.setFrameOrigin(Self.asideOrigin(height: window.frame.height, top: top, visible: visible))
         } else {
             window.center()
             window.orderFrontRegardless()
         }
+    }
+
+    /// 靠最左边，顶边尽量不动；窗口变高了，原来拖得低的要往上让，底下的按钮不能出屏幕。
+    static func asideOrigin(height: CGFloat, top: CGFloat, visible: NSRect) -> NSPoint {
+        NSPoint(x: visible.minX + 8, y: max(visible.minY, min(top, visible.maxY) - height))
     }
 
     func closeWindow() {

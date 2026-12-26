@@ -38,6 +38,16 @@ final class OnboardingScreenshotTests: XCTestCase {
         }
     }
 
+    func testAsideWindow_staysOnScreen() {
+        let visible = NSRect(x: 0, y: 80, width: 1_440, height: 790)
+        let height: CGFloat = 668
+        for top in [visible.maxY, 700, visible.minY + 10 + 548, visible.maxY + 40] {   // 贴顶、居中、拖到底边、越过顶边
+            let origin = OnboardingWindowController.asideOrigin(height: height, top: top, visible: visible)
+            XCTAssertTrue(visible.contains(NSRect(origin: origin, size: NSSize(width: 320, height: height))), "\(top) → \(origin)")
+        }
+        XCTAssertEqual(OnboardingWindowController.asideOrigin(height: height, top: 800, visible: visible).y, 800 - height)   // 放得下就不挪
+    }
+
     private func capture(_ viewModel: OnboardingViewModel, loc: LocalizationManager, name: String) throws {
         guard let dir = ProcessInfo.processInfo.environment["VOWKY_SCREENSHOT_DIR"], !dir.isEmpty else { return }
         let limited = viewModel.isLimitedToChosenApps
