@@ -175,6 +175,8 @@ final class AudioRecorderHelperSwapTests: XCTestCase {
 
         try recorder.startRecording()
         XCTAssertTrue(waitUntil(5) { collector.signalAfterZeroRun }, "换过去之后必须又有声音进同一场")
+        // 旧后端收完才开始认新来源的声音，一出声就停会抢在前面
+        XCTAssertTrue(waitUntil(5) { route.prefersHelper }, "辅助进程出声 → 判本进程处理已坏")
         _ = recorder.stopRecording()
 
         XCTAssertEqual(inLog.made.count, 1)

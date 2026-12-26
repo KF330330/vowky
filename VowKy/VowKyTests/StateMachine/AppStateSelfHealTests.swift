@@ -413,6 +413,19 @@ final class AppStateSelfHealTests: XCTestCase {
         XCTAssertEqual(RecordingAutoRestartStore.consume(now: relaunchAt, defaults: defaults), .mixed)
     }
 
+    /// 等着重启时用户自己又录了一场：录完照样重启，但不能再自动开录（用户已经停了）。
+    func test20b_userRecordsAgainBeforeRelaunch_relaunchesWithoutAutoRecording() {
+        let relaunched = expectation(description: "relaunch called")
+        appState.selfHealRelaunch = { relaunched.fulfill() }
+
+        appState.requestAudioSelfHeal(reason: .recordingDigitalZero(atStart: true), restartRecordingSource: .mixed)
+        XCTAssertNil(appState.beginRecordingTranscription())
+        appState.endRecordingTranscription()
+        wait(for: [relaunched], timeout: 5.0)
+
+        XCTAssertNil(defaults.object(forKey: RecordingAutoRestartStore.Keys.marker), "用户自己录完停了，重启后不能自己又录起来")
+    }
+
     func test21_relaunchWithoutRestartSource_writesNoMarker() {
         let relaunched = expectation(description: "relaunch called")
         appState.selfHealRelaunch = { relaunched.fulfill() }

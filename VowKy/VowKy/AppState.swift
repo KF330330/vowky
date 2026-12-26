@@ -1034,6 +1034,8 @@ final class AppState: ObservableObject {
         guard state == .idle else {
             return L("appState.error.voiceInputBusy")
         }
+        // 等着自动重启的那一两秒里，用户自己又录了一场：录完照样重启修好麦克风，但不再替他自动开录，否则停了还在录
+        pendingRecordingRestartSource = nil
         isRecordingTranscriptionInProgress = true
         return nil
     }
