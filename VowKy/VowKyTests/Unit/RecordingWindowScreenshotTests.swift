@@ -7,6 +7,8 @@ import XCTest
 /// 设了 VOWKY_SCREENSHOT_DIR（tools/ui-shots.sh）时顺便把最挤的样子拍下来。
 @MainActor
 final class RecordingWindowScreenshotTests: XCTestCase {
+    /// 屏幕调成「更大文字」的小笔记本，去掉菜单栏、程序坞和标题栏大约剩这么高
+    private static let smallScreenHeight: CGFloat = 560
     private var tempDir: URL!
     private var appState: AppState!
     private var mockRecorder: MockAudioRecorder!
@@ -118,9 +120,9 @@ final class RecordingWindowScreenshotTests: XCTestCase {
     }
 
     func testSmallScreen_windowStaysOnScreen() {
-        let small = RecordingTranscriptionView.contentSizes(availableHeight: 560)
-        XCTAssertEqual(small.initial.height, 560)
-        XCTAssertEqual(small.min.height, 560)
+        let small = RecordingTranscriptionView.contentSizes(availableHeight: Self.smallScreenHeight)
+        XCTAssertEqual(small.initial.height, Self.smallScreenHeight)
+        XCTAssertEqual(small.min.height, Self.smallScreenHeight)
         let big = RecordingTranscriptionView.contentSizes(availableHeight: 1_000)
         XCTAssertEqual(big.initial, RecordingTranscriptionView.defaultContentSize)
         XCTAssertEqual(big.min, RecordingTranscriptionView.minContentSize)
@@ -130,13 +132,20 @@ final class RecordingWindowScreenshotTests: XCTestCase {
     private func check(_ viewModel: RecordingTranscriptionViewModel, name: String) throws {
         let controller = NSHostingController(rootView: RecordingTranscriptionView(viewModel: viewModel)
             .environmentObject(LocalizationManager.shared))
+        let uncut = NSHostingController(rootView: RecordingTranscriptionView(viewModel: viewModel, cutsCardWhenShort: false)
+            .environmentObject(LocalizationManager.shared))
         for width in [RecordingTranscriptionView.minContentSize.width, RecordingTranscriptionView.defaultContentSize.width] {
-            let needed = controller.sizeThatFits(in: CGSize(width: width, height: 10)).height
+            let needed = uncut.sizeThatFits(in: CGSize(width: width, height: 10)).height
             XCTAssertLessThanOrEqual(needed, RecordingTranscriptionView.minContentSize.height - 30, "\(name) 宽 \(width) 要 \(needed)")
+            // 小屏幕上窗口只有这么高：整个内容（含底下那排按钮）不能超出去，只能是卡片底部被收掉
+            let short = controller.sizeThatFits(in: CGSize(width: width, height: Self.smallScreenHeight))
+            XCTAssertLessThanOrEqual(short.height, Self.smallScreenHeight, "\(name) 宽 \(width) 小屏幕上高 \(short.height)")
         }
         guard let dir = ProcessInfo.processInfo.environment["VOWKY_SCREENSHOT_DIR"], !dir.isEmpty else { return }
         try FileManager.default.createDirectory(atPath: dir, withIntermediateDirectories: true)
-        for (suffix, size) in [("", RecordingTranscriptionView.defaultContentSize), ("_min", RecordingTranscriptionView.minContentSize)] {
+        let small = NSSize(width: RecordingTranscriptionView.minContentSize.width, height: Self.smallScreenHeight)
+        for (suffix, size) in [("", RecordingTranscriptionView.defaultContentSize), ("_min", RecordingTranscriptionView.minContentSize), ("_small", small)] {
+            controller.sizingOptions = []
             let window = NSWindow(contentViewController: controller)
             window.isReleasedWhenClosed = false
             window.setContentSize(size)

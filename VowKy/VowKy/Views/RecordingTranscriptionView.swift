@@ -136,8 +136,8 @@ private struct RecordingImageDropDelegate: DropDelegate {
 // MARK: - View
 
 struct RecordingTranscriptionView: View {
-    /// 窗口最小内容高要装得下最挤的情形：插了图、三条黄条都亮、英文、窗口最窄。装不下时最先被挤出去的是底下
-    /// 「取消、暂停、完成」那一排。往窗口里加东西先看 RecordingWindowScreenshotTests。
+    /// 窗口最小内容高要装得下最挤的情形：插了图、三条黄条都亮、英文、窗口最窄。
+    /// 往窗口里加东西先看 RecordingWindowScreenshotTests。
     static let defaultContentSize = NSSize(width: 740, height: 680)
     static let minContentSize = NSSize(width: 540, height: 660)
 
@@ -148,6 +148,9 @@ struct RecordingTranscriptionView: View {
 
     @EnvironmentObject private var loc: LocalizationManager
     @ObservedObject var viewModel: RecordingTranscriptionViewModel
+    /// 窗口实在太矮（小屏幕上几条提示全亮）时，收掉转写卡片的底部，底下「取消、暂停、完成」那排永远留在窗口里。
+    /// 单测量内容真正要多高时关掉。
+    var cutsCardWhenShort = true
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     /// 文件名输入框是否聚焦：聚焦时把 Esc 从「取消录音」上摘掉，只用来失焦。
     @FocusState private var isFileNameFocused: Bool
@@ -911,7 +914,8 @@ struct RecordingTranscriptionView: View {
             saveAsRow
         }
         .padding(12)
-        .frame(maxHeight: .infinity)
+        .frame(minHeight: cutsCardWhenShort ? 0 : nil, maxHeight: .infinity, alignment: .top)
+        .clipped()
         .animation(reduceMotion ? nil : .easeInOut(duration: 0.2), value: viewModel.systemAudioSilenceWarning)
         .animation(reduceMotion ? nil : .easeInOut(duration: 0.2), value: viewModel.micZeroWarning)
         .animation(reduceMotion ? nil : .easeInOut(duration: 0.2), value: transcriptNotes)
