@@ -36,6 +36,9 @@ final class OnboardingWindowController {
         vm.onComplete = { [weak self] in
             self?.closeWindow()
         }
+        vm.onSettingsOpen = { [weak self] isOpen in
+            self?.standAside(isOpen)
+        }
         self.viewModel = vm
 
         let onboardingView = OnboardingView(viewModel: vm)
@@ -59,6 +62,15 @@ final class OnboardingWindowController {
         }
 
         self.window = window
+    }
+
+    /// 要照着步骤在系统设置里点：窗口靠左、留在最前，别被系统设置盖住；授权好了或离开这一步就恢复。
+    private func standAside(_ isOpen: Bool) {
+        guard let window else { return }
+        window.level = isOpen ? .floating : .normal
+        if isOpen, let visible = window.screen?.visibleFrame {
+            window.setFrameOrigin(NSPoint(x: visible.minX + 12, y: window.frame.minY))
+        }
     }
 
     func closeWindow() {
@@ -106,6 +118,8 @@ final class OnboardingViewModel: ObservableObject {
     // Try It step
     @Published var tryItState: TryItState = .ready
     @Published var recognizedText: String = ""
+    /// 按了快捷键却录不了的原因（比如麦克风没给权限）。不写出来的话，用户只看到怎么按都没反应。
+    @Published var tryItError: String?
 
     enum TryItState {
         case ready
@@ -117,12 +131,14 @@ final class OnboardingViewModel: ObservableObject {
 
     weak var appState: AppState?
     var onComplete: (() -> Void)?
+    var onSettingsOpen: ((Bool) -> Void)?
 
     private var permissionTimer: Timer?
     private var eventMonitor: Any?
     private var pendingModifierKeyCode: Int64?
     private var stateCancellable: AnyCancellable?
     private var resultCancellable: AnyCancellable?
+    private var errorCancellable: AnyCancellable?
 
     // MARK: - Navigation
 
@@ -174,6 +190,7 @@ final class OnboardingViewModel: ObservableObject {
         refreshPermissionState()
         guard !isAccessibilityGranted else { return }
 
+        permissionTimer?.invalidate()
         permissionTimer = Timer.scheduledTimer(withTimeInterval: 0.5, repeats: true) { [weak self] _ in
             DispatchQueue.main.async {
                 guard let self else { return }
@@ -189,11 +206,13 @@ final class OnboardingViewModel: ObservableObject {
     func stopPermissionPolling() {
         permissionTimer?.invalidate()
         permissionTimer = nil
+        onSettingsOpen?(false)
     }
 
     func openAccessibilitySettings() {
         AccessibilityPermission.request()
         startPermissionPolling()
+        if usesOverridePane, !isAccessibilityGranted { onSettingsOpen?(true) }
     }
 
     /// 是否正在等待用户授权（已点过按钮，轮询中）
@@ -368,6 +387,10 @@ final class OnboardingViewModel: ObservableObject {
                 }
             }
 
+        errorCancellable = appState.$errorMessage
+            .receive(on: DispatchQueue.main)
+            .sink { [weak self] in self?.tryItError = $0 }
+
         resultCancellable = appState.$lastResult
             .receive(on: DispatchQueue.main)
             .dropFirst()
@@ -382,8 +405,10 @@ final class OnboardingViewModel: ObservableObject {
     func stopTryItObserving() {
         stateCancellable?.cancel()
         resultCancellable?.cancel()
+        errorCancellable?.cancel()
         stateCancellable = nil
         resultCancellable = nil
+        errorCancellable = nil
     }
 
     func resetTryIt() {
@@ -564,6 +589,13 @@ struct PermissionsStepView: View {
                     }
                 }
 
+                if viewModel.usesOverridePane, !viewModel.isLimitedToChosenApps {
+                    Text(loc.string("onboarding.permission.overrideRetry"))
+                        .font(.caption)
+                        .foregroundColor(.secondary)
+                        .fixedSize(horizontal: false, vertical: true)
+                }
+
                 Text(loc.string("onboarding.permission.skipHint"))
                     .font(.caption)
                     .foregroundColor(.secondary)
@@ -690,6 +722,13 @@ private struct TryItStepView: View {
                             .font(.headline)
                         Text(loc.string("onboarding.tryIt.pressToStop", viewModel.hotkeyDisplay))
                             .foregroundColor(.secondary)
+                        if let error = viewModel.tryItError {
+                            Text(error)
+                                .font(.callout)
+                                .foregroundColor(.orange)
+                                .multilineTextAlignment(.center)
+                                .fixedSize(horizontal: false, vertical: true)
+                        }
                     }
                 }
 

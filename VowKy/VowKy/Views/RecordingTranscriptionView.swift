@@ -23,10 +23,17 @@ final class RecordingTranscriptionWindowController {
     var hostWindow: NSWindow? { window }
 
     static func makeWindow(rootView: some View) -> NSWindow {
-        let hostingController = NSHostingController(rootView: rootView)
-        // 不关掉的话，内容一变 SwiftUI 就按自己算的重写窗口最小尺寸，下面设的不算数，能拉到把底下那排按钮切掉
-        hostingController.sizingOptions = []
-        let window = NSWindow(contentViewController: hostingController)
+        // SwiftUI 视图直接当窗口内容时，内容一变它就重写窗口最小尺寸（实测 660 被改成 228，关掉 sizingOptions 则改成 0），
+        // 能拉到把底下那排按钮切掉。中间垫一层普通视图，它就只管自己。
+        let hosting = NSHostingController(rootView: rootView)
+        hosting.sizingOptions = []
+        let container = NSViewController()
+        container.view = NSView(frame: NSRect(origin: .zero, size: RecordingTranscriptionView.defaultContentSize))
+        container.addChild(hosting)
+        hosting.view.frame = container.view.bounds
+        hosting.view.autoresizingMask = [.width, .height]
+        container.view.addSubview(hosting.view)
+        let window = NSWindow(contentViewController: container)
         window.styleMask = [.titled, .closable, .resizable, .miniaturizable]
         // 屏幕调成「更大文字」的小笔记本放不下最小高度：按屏幕收，别让底下那排按钮跑到屏幕外
         let titleBar = window.frame.height - window.contentLayoutRect.height

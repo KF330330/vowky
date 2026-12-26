@@ -111,6 +111,7 @@
 "onboarding.permission.title" = "Grant Accessibility";
 "onboarding.permission.description" = "VowKy needs Accessibility permission to register the global hotkey and type text.\n\nAfter clicking the button below, find VowKy in System Settings and turn on the switch.";
 "onboarding.permission.descriptionOverride" = "VowKy needs your permission in System Settings to use a global hotkey and type into other apps.\n\nThe button below opens “System & App Protection Override”:\n1. Click “+” at the bottom left of the list and choose VowKy\n2. Click “Override System Protections” on the left, not the blue “Choose Apps”\n3. Click OK for every item, then “Allow System & App Protection Override”, and enter your login password";
+"onboarding.permission.overrideRetry" = "Picked the wrong one, or VowKy is greyed out under “+”? Select VowKy in the list, click “-” to remove it, then start again from step 1.";
 "onboarding.permission.granted" = "Accessibility permission granted";
 "onboarding.permission.openSettings" = "Open System Settings";
 "onboarding.permission.waiting" = "Waiting for authorization...";

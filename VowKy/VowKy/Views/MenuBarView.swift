@@ -78,6 +78,7 @@ struct MenuBarView: View {
                 Text(error)
                     .font(.system(size: 11))
                     .foregroundColor(.red)
+                    .fixedSize(horizontal: false, vertical: true)
                     .padding(.horizontal, 12)
                     .padding(.vertical, 4)
             }

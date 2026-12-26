@@ -111,6 +111,7 @@
 "onboarding.permission.title" = "授权辅助功能";
 "onboarding.permission.description" = "VowKy 需要辅助功能权限来注册全局快捷键和输入文字。\n\n点击下方按钮后，在系统设置中找到 VowKy 并开启开关。";
 "onboarding.permission.descriptionOverride" = "VowKy 要用全局快捷键、把字打进别的 App，需要你在系统设置里允许。\n\n点下面的按钮，会打开「系统与 App 保护覆盖」：\n1. 点列表左下角的「+」，选 VowKy\n2. 点左边的「覆盖系统保护」，不要点蓝色的「选取 App」\n3. 每条说明都点「好」，再点「允许系统与 App 保护覆盖」，输入登录密码";
+"onboarding.permission.overrideRetry" = "点错了，或者「+」里的 VowKy 是灰的：在列表里选中 VowKy，点「-」删掉，再从第 1 步来。";
 "onboarding.permission.granted" = "辅助功能权限已授予";
 "onboarding.permission.openSettings" = "打开系统设置";
 "onboarding.permission.waiting" = "等待授权中...";
@@ -340,9 +341,9 @@
 "recording.audioSource.system" = "系统声音";
 "recording.audioSource.mixed" = "麦克风＋系统声音";
 "recording.audioSource.help" = "选择录音来源：线上会议请选「麦克风＋系统声音」，麦克风收自己的声音，系统声音收对方的声音；建议戴耳机效果最佳，外放亦可用";
-"recording.error.systemAudioPermissionDenied" = "无法录制系统声音：请在「系统设置 → 隐私与安全性 → 屏幕与系统录音」中允许 VowKy，然后重新开始录音";
-"recording.error.systemAudioTapFailed" = "系统声音采集初始化失败（错误码 %lld）。若系统曾询问录音权限且被拒绝，请到「系统设置 → 隐私与安全性 → 屏幕与系统录音」允许 VowKy 后重新开始；也可改用「麦克风」来源";
-"recording.systemAudio.silenceWarning" = "未检测到系统声音：可能未授权或当前没有音频在播放。若从未授权，请到「系统设置 → 隐私与安全性 → 屏幕与系统录音」允许 VowKy，然后停下重新录音";
+"recording.error.systemAudioPermissionDenied" = "无法录制系统声音：请在「系统设置 → 隐私与安全性 → 录屏与系统录音」中允许 VowKy，然后重新开始录音";
+"recording.error.systemAudioTapFailed" = "系统声音采集初始化失败（错误码 %lld）。若系统曾询问录音权限且被拒绝，请到「系统设置 → 隐私与安全性 → 录屏与系统录音」允许 VowKy 后重新开始；也可改用「麦克风」来源";
+"recording.systemAudio.silenceWarning" = "未检测到系统声音：可能未授权或当前没有音频在播放。若从未授权，请到「系统设置 → 隐私与安全性 → 录屏与系统录音」允许 VowKy，然后停下重新录音";
 "recording.micZero.autoRelaunching" = "麦克风没有数据，VowKy 正在自动修复，重启后将重新开始录音…";
 "recording.micZero.midSessionWarning" = "麦克风突然没有数据了（全为 0），之后的内容录不上";
 "recording.micZero.repairButton" = "修复并重新开始录音";
