@@ -22,6 +22,8 @@ final class CompositeAudioRecorder: AudioRecorderProtocol, SystemAudioSilenceRep
     private var systemSamplesSinceMic = 0
     private var isReportingSystemStall = false
     private var isReportingMicStall = false
+    /// 只在 processingQueue 上访问。系统声音启动超时以后又起来、已经接进本场,每次 start 重置。
+    private var systemHasJoinedLate = false
 
     private var recordedSamples: [Float] = []
     private var _isPaused = false
@@ -50,7 +52,7 @@ final class CompositeAudioRecorder: AudioRecorderProtocol, SystemAudioSilenceRep
         (self.systemRecorder as? SystemAudioSilenceReporting)?.onSystemAudioSilenceChange = { [weak self] silent in
             self?.onSystemAudioSilenceChange?(silent)
         }
-        (self.systemRecorder as? SystemAudioWatchdog)?.onLateStart = { [weak self] in
+        (self.systemRecorder as? LateStartReporting)?.onLateStart = { [weak self] in
             self?.systemJoinedLate()
         }
         (self.micRecorder as? MicDigitalZeroReporting)?.onMicDigitalZeroChange = { [weak self] event in
@@ -80,6 +82,7 @@ final class CompositeAudioRecorder: AudioRecorderProtocol, SystemAudioSilenceRep
             systemSamplesSinceMic = 0
             isReportingSystemStall = false
             isReportingMicStall = false
+            systemHasJoinedLate = false
         }
 
         // 系统声音先起。起不来(没授权、输出设备不支持、卡住超时)不能连累麦克风:没选过来源的人默认就是混合,
@@ -94,6 +97,7 @@ final class CompositeAudioRecorder: AudioRecorderProtocol, SystemAudioSilenceRep
             if case SystemAudioRecorderError.timedOut = error { systemMayJoinLate = true }
             CrashLogger.log("[Composite] system audio unavailable, recording microphone only: \(error)")
             processingQueue.sync {
+                guard !systemHasJoinedLate else { return }   // 抛错到这里的工夫它已经起来、接进来了
                 mixer = StreamFIFOMixer(streamCount: 1)  // 只剩麦克风一路,不等系统声音对齐
                 isReportingSystemStall = true            // 下面直接亮提醒,10 秒后不用再报一次
             }
@@ -119,6 +123,7 @@ final class CompositeAudioRecorder: AudioRecorderProtocol, SystemAudioSilenceRep
     private func systemJoinedLate() {
         processingQueue.async { [weak self] in
             guard let self else { return }
+            self.systemHasJoinedLate = true
             self.emit(self.mixer.flushRemainder())
             self.mixer = StreamFIFOMixer(streamCount: 2)
             self.micSamplesSinceSystem = 0

@@ -1,5 +1,10 @@
 import Foundation
 
+/// start 超时抛了错、之后又起来了的，会说一声。
+protocol LateStartReporting: AnyObject {
+    var onLateStart: (() -> Void)? { get set }
+}
+
 /// 给系统声音录制的启动、停止加时限，和 `AudioRecorder` 对麦克风后端的做法一样。
 /// 录音窗口在主线程上同步调 start/stop，Core Audio 的 tap、聚合设备一旦卡住，整个 App 就跟着卡死；
 /// 1.7.0 起没选过来源的人默认也录系统声音，这条路不能没有时限。
@@ -10,7 +15,7 @@ import Foundation
 /// 例外：设了 `onLateStart` 的，start 超时照样抛错，但不放弃，继续等它起来。头一次录音时系统弹授权框，
 /// start 要等用户点完才返回，往往不止几秒；放弃的话，用户点了「允许」这一段也没有对方的声音。
 /// 每场录音新建一个（见 `RecordingTranscriptionViewModel` 的 recorderFactory）；放弃过的不能再用，再 start 直接报超时。
-final class SystemAudioWatchdog: AudioRecorderProtocol, SystemAudioSilenceReporting {
+final class SystemAudioWatchdog: AudioRecorderProtocol, SystemAudioSilenceReporting, LateStartReporting {
 
     /// 控制队列上的闭包也要用，单独成一个对象，好让闭包不必持有本类。
     private final class State {

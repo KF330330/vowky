@@ -194,6 +194,35 @@ final class SystemAudioWatchdogTests: XCTestCase {
         XCTAssertEqual(silence, [true, false])
     }
 
+    /// 卡着点：超时刚抛出来，那一路就起来了。照样要两路一起混，提醒不能留在亮着。
+    @available(macOS 14.4, *)
+    func testComposite_allowedRightAtTimeout_stillMixesBoth() throws {
+        final class JustLate: AudioRecorderProtocol, LateStartReporting {
+            var onSamplesCaptured: (([Float]) -> Void)?
+            var onLateStart: (() -> Void)?
+            var audioLevel: Float = 0
+            var isPaused = false
+            func startRecording() throws {
+                onLateStart?()
+                throw SystemAudioRecorderError.timedOut
+            }
+            func stopRecording() -> [Float] { [] }
+            func pauseRecording() {}
+            func resumeRecording() {}
+        }
+        let system = JustLate(), mic = MockAudioRecorder()
+        let composite = CompositeAudioRecorder(micRecorder: mic, systemRecorder: system)
+        var silence: [Bool] = []
+        composite.onSystemAudioSilenceChange = { silence.append($0) }
+        try composite.startRecording()
+        mic.onSamplesCaptured?(Array(repeating: 0.1, count: 1_600))
+        system.onSamplesCaptured?(Array(repeating: 0.2, count: 1_600))
+        let samples = composite.stopRecording()
+        XCTAssertEqual(samples.count, 1_600)
+        XCTAssertTrue(samples.allSatisfy { abs($0 - 0.3) < 1e-6 })
+        XCTAssertNotEqual(silence.last, true)
+    }
+
     /// 等着的时候麦克风起不来：整场失败，迟到的系统声音也要停掉。
     @available(macOS 14.4, *)
     func testComposite_micFailsWhileWaiting_lateSystemIsStopped() {
