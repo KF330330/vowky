@@ -3,7 +3,7 @@ import SwiftUI
 import XCTest
 @testable import VowKy
 
-/// 录音窗口装不装得下：插了图、两条黄条都亮的时候，底下「取消、暂停、完成」那排按钮不能被挤出去。
+/// 录音窗口装不装得下：插了图、三条黄条都亮的时候，底下「取消、暂停、完成」那排按钮不能被挤出去。
 /// 设了 VOWKY_SCREENSHOT_DIR（tools/ui-shots.sh）时顺便把最挤的样子拍下来。
 @MainActor
 final class RecordingWindowScreenshotTests: XCTestCase {
@@ -65,7 +65,7 @@ final class RecordingWindowScreenshotTests: XCTestCase {
         }
     }
 
-    func testCrowdedWindow_fitsMinimumSize() async throws {
+    private func startRecording() async throws -> RecordingTranscriptionViewModel {
         mockRecorder.samplesToEmitOnStart = [Array(repeating: Float(0.1), count: 32_000)]
         let viewModel = RecordingTranscriptionViewModel(
             appState: appState,
@@ -78,7 +78,34 @@ final class RecordingWindowScreenshotTests: XCTestCase {
         )
         viewModel.start()
         try await waitUntil { viewModel.state == .recording }
+        return viewModel
+    }
+
+    /// 真窗口上量：内容变过以后，最小尺寸还得是我们定的那个，不能被 SwiftUI 按内容改小（改小了能把底下那排按钮拉没）。
+    func testWindow_keepsItsMinimumSize() async throws {
+        let viewModel = try await startRecording()
+        let window = RecordingTranscriptionWindowController.makeWindow(
+            rootView: RecordingTranscriptionView(viewModel: viewModel).environmentObject(LocalizationManager.shared))
+        window.isReleasedWhenClosed = false
+        let expected = window.contentMinSize
+        XCTAssertEqual(expected.width, RecordingTranscriptionView.minContentSize.width)
+        window.orderFront(nil)
+        defer { window.close() }
+        RunLoop.main.run(until: Date().addingTimeInterval(0.3))
+        viewModel.insertImages(urls: try makeSourceImages(["a.png"]), anchorSeconds: 1, displaySeconds: 1)
+        await viewModel.awaitPendingImageWork()
+        RunLoop.main.run(until: Date().addingTimeInterval(0.6))
+        XCTAssertEqual(window.contentMinSize, expected)
+        viewModel.cancel()
+    }
+
+    func testCrowdedWindow_fitsMinimumSize() async throws {
+        let viewModel = try await startRecording()
         try check(viewModel, name: "recording_1_plain")
+
+        XCTAssertTrue(viewModel.handleImageDrop(urls: [tempDir.appendingPathComponent("IMG_0001.heic")]))
+        XCTAssertNotNil(viewModel.imageNote)
+        try check(viewModel, name: "recording_3_image_skipped")
 
         viewModel.insertImages(urls: try makeSourceImages(["a.png", "b.png"]), anchorSeconds: 1, displaySeconds: 1)
         await viewModel.awaitPendingImageWork()

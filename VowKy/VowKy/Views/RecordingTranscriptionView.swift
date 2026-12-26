@@ -22,6 +22,21 @@ final class RecordingTranscriptionWindowController {
     /// 录音窗口本身（「插入图片」的文件选择器以 sheet 挂在它上面）。
     var hostWindow: NSWindow? { window }
 
+    static func makeWindow(rootView: some View) -> NSWindow {
+        let hostingController = NSHostingController(rootView: rootView)
+        // 不关掉的话，内容一变 SwiftUI 就按自己算的重写窗口最小尺寸，下面设的不算数，能拉到把底下那排按钮切掉
+        hostingController.sizingOptions = []
+        let window = NSWindow(contentViewController: hostingController)
+        window.styleMask = [.titled, .closable, .resizable, .miniaturizable]
+        // 屏幕调成「更大文字」的小笔记本放不下最小高度：按屏幕收，别让底下那排按钮跑到屏幕外
+        let titleBar = window.frame.height - window.contentLayoutRect.height
+        let available = (window.screen ?? NSScreen.main).map { $0.visibleFrame.height - titleBar } ?? .greatestFiniteMagnitude
+        let size = RecordingTranscriptionView.contentSizes(availableHeight: available)
+        window.setContentSize(size.initial)
+        window.contentMinSize = size.min
+        return window
+    }
+
     /// - Parameter startAction: 窗口就绪后如何开录；nil = 普通 `start()`（自愈重启后改走 `startAfterSelfHeal`）。
     func showWindow(appState: AppState, startAction: ((RecordingTranscriptionViewModel) -> Void)? = nil) {
         NSApp.setActivationPolicy(.regular)
@@ -49,17 +64,8 @@ final class RecordingTranscriptionWindowController {
         )
         let view = RecordingTranscriptionView(viewModel: viewModel)
             .environmentObject(LocalizationManager.shared)
-        let hostingController = NSHostingController(rootView: view)
-
-        let window = NSWindow(contentViewController: hostingController)
+        let window = Self.makeWindow(rootView: view)
         window.title = L("window.recording.title")
-        window.styleMask = [.titled, .closable, .resizable, .miniaturizable]
-        // 屏幕调成「更大文字」的小笔记本放不下最小高度：按屏幕收，别让底下那排按钮跑到屏幕外
-        let titleBar = window.frame.height - window.contentLayoutRect.height
-        let available = (window.screen ?? NSScreen.main).map { $0.visibleFrame.height - titleBar } ?? .greatestFiniteMagnitude
-        let size = RecordingTranscriptionView.contentSizes(availableHeight: available)
-        window.setContentSize(size.initial)
-        window.contentMinSize = size.min
         window.backgroundColor = NSColor(
             red: 247.0 / 255.0,
             green: 250.0 / 255.0,
@@ -130,10 +136,10 @@ private struct RecordingImageDropDelegate: DropDelegate {
 // MARK: - View
 
 struct RecordingTranscriptionView: View {
-    /// 窗口最小内容高要装得下最挤的情形：插了图、两条黄条都亮、英文、窗口最窄。装不下时最先被挤出去的是底下
+    /// 窗口最小内容高要装得下最挤的情形：插了图、三条黄条都亮、英文、窗口最窄。装不下时最先被挤出去的是底下
     /// 「取消、暂停、完成」那一排。往窗口里加东西先看 RecordingWindowScreenshotTests。
-    static let defaultContentSize = NSSize(width: 680, height: 640)
-    static let minContentSize = NSSize(width: 540, height: 600)
+    static let defaultContentSize = NSSize(width: 740, height: 680)
+    static let minContentSize = NSSize(width: 540, height: 660)
 
     static func contentSizes(availableHeight: CGFloat) -> (initial: NSSize, min: NSSize) {
         (NSSize(width: defaultContentSize.width, height: min(defaultContentSize.height, availableHeight)),
@@ -727,70 +733,82 @@ struct RecordingTranscriptionView: View {
         viewModel.state == .finishing ? viewModel.finalizationDurationText : viewModel.durationText
     }
 
+    private var transcriptNotes: [String] {
+        [viewModel.diarizationNote, viewModel.engineNote, viewModel.fileNameNote, viewModel.imageNote].compactMap { $0 }
+    }
+
+    @ViewBuilder
+    private var transcriptTitle: some View {
+        Image(systemName: transcriptIconName)
+            .font(.system(size: 12, weight: .semibold))
+            .foregroundColor(TranscriptionTheme.accentDark)
+
+        Text(loc.string("recording.transcript.title"))
+            .font(.system(size: 13, weight: .semibold))
+            .foregroundColor(TranscriptionTheme.textPrimary)
+            .lineLimit(1)
+
+        Text(transcriptBadgeText)
+            .font(.system(size: 10, weight: .semibold))
+            .foregroundColor(TranscriptionTheme.accentDarkest)
+            .lineLimit(1)
+            .padding(.horizontal, 8)
+            .padding(.vertical, 4)
+            .background(
+                Capsule()
+                    .fill(TranscriptionTheme.accentBright.opacity(0.32))
+            )
+
+        if viewModel.state == .loadingModel || viewModel.state == .finishing {
+            ProgressView()
+                .controlSize(.small)
+                .tint(TranscriptionTheme.accentDeep)
+        }
+    }
+
+    @ViewBuilder
+    private var transcriptCharCount: some View {
+        if !viewModel.transcriptText.isEmpty {
+            Text(loc.string("recording.transcript.charCount", viewModel.transcriptText.count))
+                .font(.system(size: 11))
+                .foregroundColor(TranscriptionTheme.textMuted)
+                .lineLimit(1)
+        }
+    }
+
     private var transcriptCard: some View {
         VStack(alignment: .leading, spacing: 8) {
-            HStack(spacing: 8) {
-                Image(systemName: transcriptIconName)
-                    .font(.system(size: 12, weight: .semibold))
-                    .foregroundColor(TranscriptionTheme.accentDark)
+            ViewThatFits(in: .horizontal) {
+                HStack(spacing: 8) {
+                    transcriptTitle
+                    Spacer(minLength: 0)
+                    translationControls
+                    transcriptCharCount
+                }
+                VStack(alignment: .leading, spacing: 6) {
+                    HStack(spacing: 8) {
+                        transcriptTitle
+                        Spacer(minLength: 0)
+                        transcriptCharCount
+                    }
+                    translationControls
+                }
+            }
 
-                Text(loc.string("recording.transcript.title"))
-                    .font(.system(size: 13, weight: .semibold))
-                    .foregroundColor(TranscriptionTheme.textPrimary)
-
-                Text(transcriptBadgeText)
-                    .font(.system(size: 10, weight: .semibold))
-                    .foregroundColor(TranscriptionTheme.accentDarkest)
-                    .padding(.horizontal, 8)
-                    .padding(.vertical, 4)
+            // 这几句放进标题那一行会被截断：单独占一条，写全。
+            if !transcriptNotes.isEmpty {
+                Label(transcriptNotes.joined(separator: "\n"), systemImage: "exclamationmark.circle")
+                    .font(.system(size: 11, weight: .medium))
+                    .fixedSize(horizontal: false, vertical: true)
+                    .foregroundColor(TranscriptionTheme.warning)
+                    .padding(.horizontal, 10)
+                    .padding(.vertical, 6)
+                    .frame(maxWidth: .infinity, alignment: .leading)
                     .background(
-                        Capsule()
-                            .fill(TranscriptionTheme.accentBright.opacity(0.32))
+                        RoundedRectangle(cornerRadius: 8)
+                            .fill(TranscriptionTheme.warning.opacity(0.14))
                     )
-
-                if viewModel.state == .loadingModel || viewModel.state == .finishing {
-                    ProgressView()
-                        .controlSize(.small)
-                        .tint(TranscriptionTheme.accentDeep)
-                }
-
-                if let note = viewModel.diarizationNote {
-                    Text(note)
-                        .font(.system(size: 10, weight: .medium))
-                        .foregroundColor(TranscriptionTheme.warning)
-                        .lineLimit(1)
-                }
-
-                if let note = viewModel.engineNote {
-                    Text(note)
-                        .font(.system(size: 10, weight: .medium))
-                        .foregroundColor(TranscriptionTheme.warning)
-                        .lineLimit(1)
-                }
-
-                if let note = viewModel.fileNameNote {
-                    Text(note)
-                        .font(.system(size: 10, weight: .medium))
-                        .foregroundColor(TranscriptionTheme.warning)
-                        .lineLimit(1)
-                }
-
-                if let note = viewModel.imageNote {
-                    Text(note)
-                        .font(.system(size: 10, weight: .medium))
-                        .foregroundColor(TranscriptionTheme.warning)
-                        .lineLimit(1)
-                }
-
-                Spacer()
-
-                translationControls
-
-                if !viewModel.transcriptText.isEmpty {
-                    Text(loc.string("recording.transcript.charCount", viewModel.transcriptText.count))
-                        .font(.system(size: 11))
-                        .foregroundColor(TranscriptionTheme.textMuted)
-                }
+                    .transition(.opacity)
             }
 
             // 系统声音路连续 ≥10s 全零的非阻断告警:混合模式下麦克风会照常出字,
@@ -896,6 +914,7 @@ struct RecordingTranscriptionView: View {
         .frame(maxHeight: .infinity)
         .animation(reduceMotion ? nil : .easeInOut(duration: 0.2), value: viewModel.systemAudioSilenceWarning)
         .animation(reduceMotion ? nil : .easeInOut(duration: 0.2), value: viewModel.micZeroWarning)
+        .animation(reduceMotion ? nil : .easeInOut(duration: 0.2), value: transcriptNotes)
         .transcriptionCardStyle()
     }
 
@@ -969,14 +988,27 @@ struct RecordingTranscriptionView: View {
                 .help(loc.string("recording.images.help"))
             }
 
-            Spacer()
+            Spacer(minLength: 0)
 
+            ViewThatFits(in: .horizontal) {
+                outputButtons
+                outputButtons.labelStyle(.iconOnly)
+            }
+            .layoutPriority(1)
+        }
+        .controlSize(.small)
+        .frame(height: 34)
+    }
+
+    private var outputButtons: some View {
+        HStack(spacing: 9) {
             Button {
                 viewModel.copyResult()
             } label: {
                 Label(loc.string("recording.button.copy"), systemImage: "doc.on.doc")
             }
             .buttonStyle(TranscriptionSecondaryButtonStyle())
+            .help(loc.string("recording.button.copy"))
             .disabled(!viewModel.canCopyResult)
 
             Button {
@@ -985,10 +1017,9 @@ struct RecordingTranscriptionView: View {
                 Label(loc.string("recording.button.openFolder"), systemImage: "folder")
             }
             .buttonStyle(TranscriptionSecondaryButtonStyle())
+            .help(loc.string("recording.button.openFolder"))
             .disabled(!viewModel.canOpenOutputFolder)
         }
-        .controlSize(.small)
-        .frame(height: 34)
     }
 
     private var isLiveState: Bool {
