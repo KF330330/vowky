@@ -50,6 +50,9 @@ final class CompositeAudioRecorder: AudioRecorderProtocol, SystemAudioSilenceRep
         (self.systemRecorder as? SystemAudioSilenceReporting)?.onSystemAudioSilenceChange = { [weak self] silent in
             self?.onSystemAudioSilenceChange?(silent)
         }
+        (self.systemRecorder as? SystemAudioWatchdog)?.onLateStart = { [weak self] in
+            self?.systemJoinedLate()
+        }
         (self.micRecorder as? MicDigitalZeroReporting)?.onMicDigitalZeroChange = { [weak self] event in
             self?.forwardMicDigitalZero(event)
         }
@@ -81,11 +84,14 @@ final class CompositeAudioRecorder: AudioRecorderProtocol, SystemAudioSilenceRep
 
         // 系统声音先起。起不来(没授权、输出设备不支持、卡住超时)不能连累麦克风:没选过来源的人默认就是混合,
         // 原来只录麦克风好好的,不该因此一段都录不了。改成只录麦克风,并点亮「未检测到系统声音」。
+        // 超时多半是用户还没点系统弹的授权框:麦克风先录,那一路起来了再接进来(见 systemJoinedLate)。
         var systemStarted = true
+        var systemMayJoinLate = false
         do {
             try systemRecorder.startRecording()
         } catch {
             systemStarted = false
+            if case SystemAudioRecorderError.timedOut = error { systemMayJoinLate = true }
             CrashLogger.log("[Composite] system audio unavailable, recording microphone only: \(error)")
             processingQueue.sync {
                 mixer = StreamFIFOMixer(streamCount: 1)  // 只剩麦克风一路,不等系统声音对齐
@@ -97,10 +103,28 @@ final class CompositeAudioRecorder: AudioRecorderProtocol, SystemAudioSilenceRep
             try micRecorder.startRecording()
         } catch {
             NSLog("[VowKy][Composite] mic start failed — rolling back system audio: \(error.localizedDescription)")
-            if systemStarted { _ = systemRecorder.stopRecording() }
+            if systemStarted || systemMayJoinLate { _ = systemRecorder.stopRecording() }
             throw error
         }
-        if !systemStarted { onSystemAudioSilenceChange?(true) }
+        if !systemStarted {
+            // 在队列里报:麦克风启动的工夫系统声音可能已经接进来、把提醒撤了,不能再亮回去
+            processingQueue.sync {
+                if isReportingSystemStall { onSystemAudioSilenceChange?(true) }
+            }
+        }
+    }
+
+    /// 迟到的系统声音起来了(用户刚点了「允许」):从这一刻起两路一起混,之前录的麦克风照旧。
+    /// 先撤提醒;真没声音的话,10 秒后系统声音自己的静音检测会再亮。
+    private func systemJoinedLate() {
+        processingQueue.async { [weak self] in
+            guard let self else { return }
+            self.emit(self.mixer.flushRemainder())
+            self.mixer = StreamFIFOMixer(streamCount: 2)
+            self.micSamplesSinceSystem = 0
+            self.isReportingSystemStall = false
+            self.onSystemAudioSilenceChange?(false)
+        }
     }
 
     func stopRecording() -> [Float] {
