@@ -64,16 +64,26 @@ final class OnboardingWindowController {
         self.window = window
     }
 
-    /// 要照着步骤在系统设置里点：窗口靠左、留在最前，别被系统设置盖住；授权好了或离开这一步就恢复。
+    /// 要照着步骤在系统设置里点：窗口收窄、靠到最左边，和居中的系统设置并排，步骤一直看得见。
+    /// 不浮在最前：系统设置弹的框会伸到左边来，浮着就把要点的「覆盖系统保护」挡住了（12-26 在虚拟机里试出来的）。
+    /// 屏幕不够宽、并排不下就不动。授权好了或离开这一步就恢复。
     private func standAside(_ isOpen: Bool) {
-        guard let window else { return }
-        window.level = isOpen ? .floating : .normal
-        if isOpen, let visible = window.screen?.visibleFrame {
-            window.setFrameOrigin(NSPoint(x: visible.minX + 12, y: window.frame.minY))
+        guard let window, let viewModel, viewModel.isStandingAside != isOpen,
+              let visible = window.screen?.visibleFrame,
+              !isOpen || (visible.width >= 1_400 && visible.height >= 700) else { return }
+        let top = window.frame.maxY
+        viewModel.isStandingAside = isOpen
+        window.setContentSize(viewModel.windowSize)
+        if isOpen {
+            window.setFrameOrigin(NSPoint(x: visible.minX + 8, y: top - window.frame.height))
+        } else {
+            window.center()
+            window.orderFrontRegardless()
         }
     }
 
     func closeWindow() {
+        viewModel?.onSettingsOpen = nil
         viewModel?.cleanup()
         removeCloseObserver()
         window?.close()
@@ -86,6 +96,7 @@ final class OnboardingWindowController {
         // 不注册开机自启、不打 onboarding_done 埋点——那两样保留给真正走完引导的 completeOnboarding()。
         UserDefaults.standard.set(true, forKey: "hasCompletedOnboarding")
         viewModel?.appState?.startHotkey()
+        viewModel?.onSettingsOpen = nil   // 窗口正在关，别再动它
         viewModel?.cleanup()
         removeCloseObserver()
         window = nil
@@ -109,7 +120,11 @@ final class OnboardingViewModel: ObservableObject {
     @Published var isLimitedToChosenApps = false
     /// macOS 27.3 起授权要自己去加，步骤多几行，窗口也高一些。
     var usesOverridePane = AccessibilityPermission.usesOverridePane
-    var windowSize: NSSize { NSSize(width: 520, height: usesOverridePane ? 520 : 420) }
+    /// 去系统设置里点的时候收窄，和它并排（见 OnboardingWindowController.standAside）
+    @Published var isStandingAside = false
+    var windowSize: NSSize {
+        isStandingAside ? NSSize(width: 320, height: 640) : NSSize(width: 520, height: usesOverridePane ? 520 : 420)
+    }
     @Published var hotkeyDisplay: String = HotkeyConfig.current.displayName
     @Published var isRecordingHotkey: Bool = false
     @Published var hasConflict: Bool = false
@@ -441,7 +456,7 @@ struct OnboardingView: View {
                 }
             }
             .frame(maxWidth: .infinity, maxHeight: .infinity)
-            .padding(32)
+            .padding(viewModel.isStandingAside ? 20 : 32)
 
             Divider()
 
@@ -479,7 +494,7 @@ struct OnboardingView: View {
                     .disabled(isNextDisabled)
                 }
             }
-            .padding(.horizontal, 24)
+            .padding(.horizontal, viewModel.isStandingAside ? 16 : 24)
             .padding(.vertical, 16)
         }
         .frame(width: viewModel.windowSize.width, height: viewModel.windowSize.height)

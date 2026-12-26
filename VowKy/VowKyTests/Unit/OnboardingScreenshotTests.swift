@@ -24,12 +24,15 @@ final class OnboardingScreenshotTests: XCTestCase {
         for language in [AppLanguage.zhHans, .en] {
             LanguagePreferenceStore.save(language)
             let loc = LocalizationManager()
-            for (name, override, limited) in [("old", false, false), ("override", true, false), ("limited", true, true)] {
+            for (name, override, limited, aside) in [("old", false, false, false), ("override", true, false, false), ("limited", true, true, false),
+                                                     ("aside", true, false, true), ("aside_limited", true, true, true)] {
                 let viewModel = makeViewModel(override: override, limited: limited)
+                viewModel.isStandingAside = aside
+                let margins: CGFloat = aside ? 40 : 64
                 let step = NSHostingView(rootView: PermissionsStepView(viewModel: viewModel).environmentObject(loc)
-                    .frame(width: viewModel.windowSize.width - 64))
-                // 上下各 32 的边距，加底下那条按钮栏（约 57）
-                XCTAssertLessThanOrEqual(step.fittingSize.height, viewModel.windowSize.height - 64 - 57, "\(language.rawValue) \(name)")
+                    .frame(width: viewModel.windowSize.width - margins))
+                // 上下边距，加底下那条按钮栏（约 57）
+                XCTAssertLessThanOrEqual(step.fittingSize.height, viewModel.windowSize.height - margins - 57, "\(language.rawValue) \(name)")
                 try capture(viewModel, loc: loc, name: "onboarding_permission_\(name)_\(language.rawValue).png")
             }
         }
