@@ -931,6 +931,23 @@ struct RecordingTranscriptionView: View {
 
     private var footer: some View {
         HStack(spacing: 9) {
+            sessionButtons
+                .layoutPriority(2)   // 地方不够时先保这几个的字，再轮到右边两个
+
+            Spacer(minLength: 0)
+
+            ViewThatFits(in: .horizontal) {
+                outputButtons
+                outputButtons.labelStyle(.iconOnly)
+            }
+            .layoutPriority(1)
+        }
+        .controlSize(.small)
+        .frame(height: 34)
+    }
+
+    private var sessionButtons: some View {
+        HStack(spacing: 9) {
             if viewModel.canCancel {
                 Button {
                     viewModel.cancel()
@@ -998,17 +1015,7 @@ struct RecordingTranscriptionView: View {
                 .keyboardShortcut("i", modifiers: .command)
                 .help(loc.string("recording.images.help"))
             }
-
-            Spacer(minLength: 0)
-
-            ViewThatFits(in: .horizontal) {
-                outputButtons
-                outputButtons.labelStyle(.iconOnly)
-            }
-            .layoutPriority(1)
         }
-        .controlSize(.small)
-        .frame(height: 34)
     }
 
     private var outputButtons: some View {
